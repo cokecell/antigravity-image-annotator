@@ -142,6 +142,89 @@ html, body {
   box-shadow: 0 0 0 2px var(--dot);
 }
 
+/* PDF Multi-Page Navigation Bar */
+.pdf-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-2));
+  border-bottom: 1px solid var(--bd-1);
+  flex-shrink: 0;
+}
+
+.pdf-bar[hidden] {
+  display: none;
+}
+
+.pdf-bar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pdf-tag {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+}
+
+.pdf-page-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+.pdf-page-input {
+  width: 44px;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid var(--bd-1);
+  border-radius: 5px;
+  background: var(--bg-1);
+  color: var(--fg-1);
+  font-size: 12px;
+  text-align: center;
+  font-family: inherit;
+  user-select: text;
+}
+
+.pdf-page-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.pdf-marked-pages {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.pdf-marked-pill {
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-1));
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pdf-marked-pill.current {
+  background: var(--accent);
+  color: #ffffff;
+}
+
 /* Main Area */
 .main-area {
   flex: 1;
@@ -205,6 +288,31 @@ html, body {
   border-color: var(--accent);
 }
 
+.ws-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px 2px;
+}
+
+.ws-tab {
+  flex: 1;
+  height: 24px;
+  border: 1px solid var(--bd-1);
+  border-radius: 6px;
+  background: var(--bg-1);
+  color: var(--fg-2);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.ws-tab.active {
+  background: color-mix(in srgb, var(--accent) 15%, var(--bg-1));
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .workspace-list {
   flex: 1;
   overflow-y: auto;
@@ -224,8 +332,24 @@ html, body {
   background: transparent;
   color: var(--fg-1);
   text-align: left;
-  cursor: pointer;
+  cursor: grab;
   font-family: inherit;
+}
+
+.ws-item:active {
+  cursor: grabbing;
+}
+
+.ws-item-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ws-kind-ico {
+  font-size: 12px;
+  flex-shrink: 0;
 }
 
 .ws-item:hover {
@@ -473,6 +597,32 @@ kbd {
   font-family: inherit;
   outline: none;
   user-select: text;
+}
+
+/* Loading Overlay */
+.loading-overlay {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--bg-1) 70%, transparent);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 18;
+}
+
+.loading-overlay[hidden] {
+  display: none;
+}
+
+.loading-box {
+  padding: 12px 18px;
+  border-radius: 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--bd-1);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 /* Drag Overlay */

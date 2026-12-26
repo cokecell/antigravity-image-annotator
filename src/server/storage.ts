@@ -1,18 +1,23 @@
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, extname, join, relative, resolve } from 'node:path';
-import type {
-  DraftState,
-  ExportAnnotationSummary,
-  ExportResultPayload,
-  WorkspaceImageEntry,
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  normalizeDroppedPath,
+  type DraftState,
+  type ExportAnnotationSummary,
+  type ExportResultPayload,
+  type SupportedFileKind,
+  type WorkspaceFileEntry,
 } from '../shared/types.js';
 
 export const IMAGE_MIME_MAP: Record<string, string> = {
@@ -23,6 +28,8 @@ export const IMAGE_MIME_MAP: Record<string, string> = {
   '.gif': 'image/gif',
   '.bmp': 'image/bmp',
 };
+
+export const PDF_MIME = 'application/pdf';
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -54,6 +61,10 @@ const TYPE_LABEL_ZH: Record<string, string> = {
   mask: '涂抹重绘蒙版',
 };
 
+const INLINE_MAX_BYTES = 5 * 1024 * 1024; // Files >5MB use chunked transfer
+const CHUNK_SIZE = 2 * 1024 * 1024; // 2MB raw (~2.67MB base64) per chunk
+const MAX_FILE_BYTES = 120 * 1024 * 1024; // 120MB ceiling for large multi-page PDFs
+
 export function formatCircledNumber(num: number): string {
   if (num >= 1 && num <= CIRCLED_NUMS.length) return CIRCLED_NUMS[num - 1];
   return `#${num}`;
@@ -68,7 +79,7 @@ function sanitizeSlug(name: string): string {
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
     .replace(/\s+/g, '_')
     .slice(0, 48);
-  return base || 'image';
+  return base || 'file';
 }
 
 function parseDataUrl(dataUrl: string): { mime: string; ext: string; buffer: Buffer } {
@@ -83,6 +94,7 @@ function parseDataUrl(dataUrl: string): { mime: string; ext: string; buffer: Buf
     'image/webp': '.webp',
     'image/gif': '.gif',
     'image/bmp': '.bmp',
+    'application/pdf': '.pdf',
   };
   return {
     mime,
@@ -91,17 +103,36 @@ function parseDataUrl(dataUrl: string): { mime: string; ext: string; buffer: Buf
   };
 }
 
+export interface LoadedFilePayload {
+  kind: SupportedFileKind;
+  path: string;
+  name: string;
+  mime: string;
+  size: number;
+  imageKey: string;
+  chunked: boolean;
+  dataUrl?: string;
+  base64?: string;
+  chunkSize?: number;
+  totalChunks?: number;
+  draft: DraftState | null;
+}
+
 export class AnnotatorStorage {
   readonly dataDir: string;
   readonly draftsDir: string;
   readonly uploadsDir: string;
   readonly exportsDir: string;
+  readonly settingsFile: string;
+  readonly pdfAssetsDir: string;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, pdfAssetsDir: string) {
     this.dataDir = resolve(dataDir);
     this.draftsDir = join(this.dataDir, 'drafts');
     this.uploadsDir = join(this.dataDir, 'uploads');
     this.exportsDir = join(this.dataDir, 'exports');
+    this.settingsFile = join(this.dataDir, 'settings.json');
+    this.pdfAssetsDir = resolve(pdfAssetsDir);
     this.ensureDirs();
   }
 
@@ -113,19 +144,80 @@ export class AnnotatorStorage {
     }
   }
 
-  listWorkspaceImages(
-    rootDir: string,
-    maxDepth = 3,
-    maxFiles = 120,
-  ): { rootDir: string; images: WorkspaceImageEntry[] } {
-    const resolvedRoot = resolve(rootDir);
-    if (!existsSync(resolvedRoot)) {
-      return { rootDir: resolvedRoot, images: [] };
+  saveRememberedWorkspaceDir(dir: string): void {
+    const clean = dir.trim();
+    if (!clean || !existsSync(clean)) return;
+    try {
+      this.ensureDirs();
+      writeFileSync(
+        this.settingsFile,
+        JSON.stringify({ lastWorkspaceDir: resolve(clean), updatedAt: new Date().toISOString() }, null, 2),
+        'utf8',
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  loadRememberedWorkspaceDir(): string {
+    if (!existsSync(this.settingsFile)) return '';
+    try {
+      const data = JSON.parse(readFileSync(this.settingsFile, 'utf8')) as {
+        lastWorkspaceDir?: string;
+      };
+      if (data.lastWorkspaceDir && existsSync(data.lastWorkspaceDir)) {
+        return data.lastWorkspaceDir;
+      }
+    } catch {
+      // ignore
+    }
+    return '';
+  }
+
+  /**
+   * Resolve a path or file:// URI dropped from Antigravity workspace, Explorer, or clipboard.
+   */
+  resolveInputFilePath(rawPath: string, workspaceDir?: string): string {
+    const norm = normalizeDroppedPath(rawPath);
+    if (!norm) {
+      throw new Error('文件路径为空');
     }
 
-    const images: WorkspaceImageEntry[] = [];
+    const candidates: string[] = [];
+    if (isAbsolute(norm)) {
+      candidates.push(resolve(norm));
+    } else {
+      if (workspaceDir && existsSync(workspaceDir)) {
+        candidates.push(resolve(workspaceDir, norm));
+      }
+      const remembered = this.loadRememberedWorkspaceDir();
+      if (remembered && remembered !== workspaceDir) {
+        candidates.push(resolve(remembered, norm));
+      }
+      candidates.push(resolve(norm));
+    }
+
+    for (const cand of candidates) {
+      if (existsSync(cand)) return cand;
+    }
+
+    throw new Error(`找不到文件: ${norm}`);
+  }
+
+  listWorkspaceFiles(
+    rootDir: string,
+    maxDepth = 4,
+    maxFiles = 300,
+  ): { rootDir: string; files: WorkspaceFileEntry[] } {
+    const resolvedRoot = resolve(rootDir);
+    if (!existsSync(resolvedRoot)) {
+      return { rootDir: resolvedRoot, files: [] };
+    }
+    this.saveRememberedWorkspaceDir(resolvedRoot);
+
+    const files: WorkspaceFileEntry[] = [];
     const walk = (dir: string, depth: number) => {
-      if (depth > maxDepth || images.length >= maxFiles) return;
+      if (depth > maxDepth || files.length >= maxFiles) return;
       let entries;
       try {
         entries = readdirSync(dir, { withFileTypes: true });
@@ -134,7 +226,7 @@ export class AnnotatorStorage {
       }
 
       for (const entry of entries) {
-        if (images.length >= maxFiles) break;
+        if (files.length >= maxFiles) break;
         const name = entry.name;
         if (name.startsWith('.') || IGNORED_DIRS.has(name)) continue;
 
@@ -144,17 +236,21 @@ export class AnnotatorStorage {
           continue;
         }
         const ext = extname(name).toLowerCase();
-        if (!IMAGE_MIME_MAP[ext]) continue;
+        let kind: SupportedFileKind | null = null;
+        if (ext === '.pdf') kind = 'pdf';
+        else if (IMAGE_MIME_MAP[ext]) kind = 'image';
+        if (!kind) continue;
 
         try {
           const st = statSync(fullPath);
           const relPath = relative(resolvedRoot, fullPath);
           const parentFolder = dirname(relPath);
-          images.push({
+          files.push({
             path: fullPath,
             relPath,
             name,
             folder: parentFolder === '.' ? '' : parentFolder,
+            kind,
             size: st.size,
             mtimeMs: st.mtimeMs,
           });
@@ -165,71 +261,149 @@ export class AnnotatorStorage {
     };
 
     walk(resolvedRoot, 0);
-    images.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    return { rootDir: resolvedRoot, images };
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return { rootDir: resolvedRoot, files };
   }
 
-  loadImageFile(imagePath: string): {
-    path: string;
-    name: string;
-    mime: string;
-    size: number;
-    dataUrl: string;
-    imageKey: string;
-    draft: DraftState | null;
-  } {
-    const fullPath = resolve(imagePath);
-    if (!existsSync(fullPath)) {
-      throw new Error(`找不到图片文件: ${fullPath}`);
-    }
+  loadFile(rawPath: string, workspaceDir?: string): LoadedFilePayload {
+    const fullPath = this.resolveInputFilePath(rawPath, workspaceDir);
     const st = statSync(fullPath);
     if (!st.isFile()) {
       throw new Error(`目标不是文件: ${fullPath}`);
     }
-    const maxBytes = 35 * 1024 * 1024;
-    if (st.size > maxBytes) {
-      throw new Error(`图片超过 35MB 限制 (${(st.size / (1024 * 1024)).toFixed(1)} MB)`);
+    if (st.size > MAX_FILE_BYTES) {
+      throw new Error(`文件超过 120MB 限制 (${(st.size / (1024 * 1024)).toFixed(1)} MB)`);
     }
+
     const ext = extname(fullPath).toLowerCase();
-    const mime = IMAGE_MIME_MAP[ext];
+    const isPdf = ext === '.pdf';
+    const mime = isPdf ? PDF_MIME : IMAGE_MIME_MAP[ext];
     if (!mime) {
-      throw new Error(`不支持的图片格式: ${ext || '(无扩展名)'}`);
+      throw new Error(`不支持的文件格式: ${ext || '(无扩展名)'}（支持 PNG/JPG/WebP/GIF/BMP/PDF）`);
     }
-    const buf = readFileSync(fullPath);
-    const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+
+    const kind: SupportedFileKind = isPdf ? 'pdf' : 'image';
     const imageKey = hashKey(fullPath.toLowerCase());
-    const draft = this.loadDraft(imageKey);
+    const draft = isPdf ? this.loadDraft(hashKey(`${fullPath.toLowerCase()}#page=1`)) : this.loadDraft(imageKey);
+
+    if (st.size > INLINE_MAX_BYTES) {
+      const totalChunks = Math.ceil(st.size / CHUNK_SIZE);
+      return {
+        kind,
+        path: fullPath,
+        name: basename(fullPath),
+        mime,
+        size: st.size,
+        imageKey,
+        chunked: true,
+        chunkSize: CHUNK_SIZE,
+        totalChunks,
+        draft,
+      };
+    }
+
+    const buf = readFileSync(fullPath);
+    const base64 = buf.toString('base64');
     return {
+      kind,
       path: fullPath,
       name: basename(fullPath),
       mime,
       size: st.size,
-      dataUrl,
       imageKey,
+      chunked: false,
+      base64: isPdf ? base64 : undefined,
+      dataUrl: isPdf ? undefined : `data:${mime};base64,${base64}`,
       draft,
     };
   }
 
-  saveUploadedSource(imageName: string, dataUrl: string): {
+  readFileChunk(
+    rawPath: string,
+    chunkIndex: number,
+    chunkSize = CHUNK_SIZE,
+  ): { chunkIndex: number; base64: string; byteLength: number } {
+    const fullPath = resolve(rawPath);
+    if (!existsSync(fullPath)) {
+      throw new Error(`文件不存在: ${fullPath}`);
+    }
+    const st = statSync(fullPath);
+    const offset = chunkIndex * chunkSize;
+    if (offset < 0 || offset >= st.size) {
+      throw new Error(`分片索引越界: ${chunkIndex}`);
+    }
+    const len = Math.min(chunkSize, st.size - offset);
+    const buf = Buffer.allocUnsafe(len);
+    const fd = openSync(fullPath, 'r');
+    try {
+      readSync(fd, buf, 0, len, offset);
+    } finally {
+      closeSync(fd);
+    }
+    return {
+      chunkIndex,
+      base64: buf.toString('base64'),
+      byteLength: len,
+    };
+  }
+
+  readPdfAsset(kind: 'cMapUrl' | 'standardFontDataUrl', filename: string): string {
+    const subDir = kind === 'cMapUrl' ? 'cmaps' : 'standard_fonts';
+    const baseDir = resolve(this.pdfAssetsDir, subDir);
+    const safeName = basename(filename);
+    const target = resolve(baseDir, safeName);
+    if (!target.startsWith(baseDir) || !existsSync(target)) {
+      throw new Error(`PDF asset not found: ${subDir}/${safeName}`);
+    }
+    return readFileSync(target).toString('base64');
+  }
+
+  saveUploadedSource(
+    fileName: string,
+    dataUrlOrBase64: string,
+    mimeHint?: string,
+  ): {
     originalPath: string;
     imageKey: string;
     name: string;
     size: number;
+    kind: SupportedFileKind;
   } {
     this.ensureDirs();
-    const { ext, buffer } = parseDataUrl(dataUrl);
+    let buffer: Buffer;
+    let ext: string;
+    let kind: SupportedFileKind;
+
+    if (dataUrlOrBase64.startsWith('data:')) {
+      const parsed = parseDataUrl(dataUrlOrBase64);
+      buffer = parsed.buffer;
+      ext = parsed.ext;
+      kind = parsed.mime === PDF_MIME ? 'pdf' : 'image';
+    } else {
+      buffer = Buffer.from(dataUrlOrBase64, 'base64');
+      const lowerExt = extname(fileName).toLowerCase();
+      if (mimeHint === PDF_MIME || lowerExt === '.pdf') {
+        ext = '.pdf';
+        kind = 'pdf';
+      } else {
+        ext = IMAGE_MIME_MAP[lowerExt] ? lowerExt : '.png';
+        kind = 'image';
+      }
+    }
+
     const contentHash = createHash('sha1').update(buffer).digest('hex').slice(0, 12);
-    const slug = sanitizeSlug(imageName);
-    const fileName = `${slug}_${contentHash}${ext}`;
-    const originalPath = join(this.uploadsDir, fileName);
+    const slug = sanitizeSlug(fileName);
+    const outName = `${slug}_${contentHash}${ext}`;
+    const originalPath = join(this.uploadsDir, outName);
     if (!existsSync(originalPath)) {
       writeFileSync(originalPath, buffer);
     }
     return {
       originalPath,
       imageKey: hashKey(originalPath.toLowerCase()),
-      name: imageName || fileName,
+      name: fileName || outName,
       size: buffer.length,
+      kind,
     };
   }
 
@@ -246,6 +420,8 @@ export class AnnotatorStorage {
           imageKey: safeKey,
           originalPath: payload.originalPath,
           imageName: payload.imageName,
+          pdfPage: payload.pdfPage,
+          pdfTotalPages: payload.pdfTotalPages,
           updatedAt,
         },
         null,
@@ -271,6 +447,8 @@ export class AnnotatorStorage {
     originalPath?: string;
     imageName?: string;
     imageKey?: string;
+    pdfPage?: number;
+    pdfTotalPages?: number;
     updatedAt?: string;
   } | null {
     const p = join(this.draftsDir, 'last-session.json');
@@ -280,6 +458,8 @@ export class AnnotatorStorage {
         imageKey?: string;
         originalPath?: string;
         imageName?: string;
+        pdfPage?: number;
+        pdfTotalPages?: number;
         updatedAt?: string;
       };
       if (data.originalPath && !existsSync(data.originalPath)) {
@@ -295,6 +475,9 @@ export class AnnotatorStorage {
     imageName: string;
     originalPath?: string;
     originalDataUrl?: string;
+    sourcePdfPath?: string;
+    pdfPage?: number;
+    pdfTotalPages?: number;
     annotatedDataUrl: string;
     maskDataUrl?: string;
     width: number;
@@ -309,21 +492,24 @@ export class AnnotatorStorage {
     const stamp =
       `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_` +
       `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const pageSuffix = params.pdfPage ? `_p${params.pdfPage}` : '';
     const slug = sanitizeSlug(params.imageName);
-    const exportId = `${stamp}_${slug}`;
+    const exportId = `${stamp}_${slug}${pageSuffix}`;
     const exportDir = join(this.exportsDir, exportId);
     mkdirSync(exportDir, { recursive: true });
 
-    // 1. Resolve or save clean original image (never modifies user's file)
-    let originalPath = params.originalPath ? resolve(params.originalPath) : '';
-    if (!originalPath || !existsSync(originalPath)) {
-      if (params.originalDataUrl) {
-        const parsed = parseDataUrl(params.originalDataUrl);
-        originalPath = join(exportDir, `original${parsed.ext}`);
-        writeFileSync(originalPath, parsed.buffer);
-      } else {
-        originalPath = '';
-      }
+    // 1. Resolve or save clean original image (for PDFs, always save the clean rendered page PNG!)
+    let originalPath = '';
+    const isPdfSource = Boolean(params.sourcePdfPath || params.pdfPage);
+    if (!isPdfSource && params.originalPath && existsSync(params.originalPath)) {
+      originalPath = resolve(params.originalPath);
+    } else if (params.originalDataUrl) {
+      const parsed = parseDataUrl(params.originalDataUrl);
+      const origName = params.pdfPage ? `page_${params.pdfPage}_original${parsed.ext}` : `original${parsed.ext}`;
+      originalPath = join(exportDir, origName);
+      writeFileSync(originalPath, parsed.buffer);
+    } else if (params.originalPath && existsSync(params.originalPath)) {
+      originalPath = resolve(params.originalPath);
     }
 
     // 2. Save high-res composited annotated image
@@ -331,7 +517,7 @@ export class AnnotatorStorage {
     const annotatedPath = join(exportDir, `annotated${annotatedParsed.ext}`);
     writeFileSync(annotatedPath, annotatedParsed.buffer);
 
-    // 3. Optional black-and-white mask image (if brush mask strokes exist)
+    // 3. Optional black-and-white mask image
     let maskPath: string | undefined;
     if (params.maskDataUrl) {
       const maskParsed = parseDataUrl(params.maskDataUrl);
@@ -339,12 +525,20 @@ export class AnnotatorStorage {
       writeFileSync(maskPath, maskParsed.buffer);
     }
 
-    // 4. Build concise, structured Markdown summary for the AI model
+    const sourcePdfPath =
+      params.sourcePdfPath && existsSync(params.sourcePdfPath)
+        ? resolve(params.sourcePdfPath)
+        : undefined;
+
+    // 4. Build concise, structured Markdown summary
     const markdownSummary = buildAnnotationMarkdown({
       imageName: params.imageName,
       width: params.width,
       height: params.height,
       originalPath,
+      sourcePdfPath,
+      pdfPage: params.pdfPage,
+      pdfTotalPages: params.pdfTotalPages,
       annotatedPath,
       maskPath,
       annotations: params.annotations,
@@ -362,6 +556,9 @@ export class AnnotatorStorage {
           width: params.width,
           height: params.height,
           originalPath,
+          sourcePdfPath: sourcePdfPath ?? null,
+          pdfPage: params.pdfPage ?? null,
+          pdfTotalPages: params.pdfTotalPages ?? null,
           annotatedPath,
           maskPath: maskPath ?? null,
           summaryNote: params.summaryNote?.trim() || '',
@@ -377,12 +574,17 @@ export class AnnotatorStorage {
     writeFileSync(markdownPath, markdownSummary, 'utf8');
 
     const count = params.annotations.length;
-    const label = `标注图: ${params.imageName}${count > 0 ? ` (${count}处批注)` : ''}`;
+    const pageTag = params.pdfPage ? `P${params.pdfPage}` : '';
+    const metaParts = [pageTag, count > 0 ? `${count}处批注` : ''].filter(Boolean).join(' · ');
+    const label = `标注: ${params.imageName}${metaParts ? ` (${metaParts})` : ''}`;
 
     return {
       exportId,
       exportDir,
       originalPath,
+      sourcePdfPath,
+      pdfPage: params.pdfPage,
+      pdfTotalPages: params.pdfTotalPages,
       annotatedPath,
       maskPath,
       jsonPath,
@@ -399,16 +601,27 @@ export function buildAnnotationMarkdown(input: {
   width: number;
   height: number;
   originalPath: string;
+  sourcePdfPath?: string;
+  pdfPage?: number;
+  pdfTotalPages?: number;
   annotatedPath: string;
   maskPath?: string;
   annotations: ExportAnnotationSummary[];
   summaryNote: string;
 }): string {
+  const pageInfo = input.pdfPage
+    ? ` · 第 ${input.pdfPage}${input.pdfTotalPages ? ` / ${input.pdfTotalPages}` : ''} 页`
+    : '';
   const lines: string[] = [
     '[Image Annotation Package]',
-    `- 图片名称: ${input.imageName} (${input.width}×${input.height})`,
-    `- 标注合成图 (含圈选/箭头/编号，请先调用 read_file 高清查看): ${input.annotatedPath}`,
+    `- 文件名称: ${input.imageName}${pageInfo} (${input.width}×${input.height})`,
   ];
+  if (input.sourcePdfPath) {
+    lines.push(`- 源 PDF 文件: ${input.sourcePdfPath}${pageInfo}`);
+  }
+  lines.push(
+    `- 标注合成图 (含圈选/箭头/编号，请先调用 read_file 高清查看): ${input.annotatedPath}`,
+  );
   if (input.originalPath) {
     lines.push(
       `- 干净原图 (无标记底图，如需重绘或局部修改请以此图为源图): ${input.originalPath}`,

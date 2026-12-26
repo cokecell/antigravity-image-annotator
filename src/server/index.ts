@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { AnnotatorStorage } from './storage.js';
+import { AnnotatorStorage, hashKey } from './storage.js';
 
 const APP_URI = 'ui://image-annotator/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
@@ -21,19 +21,31 @@ const DATA_DIR =
   process.env.PLUGIN_DATA ||
   join(homedir(), '.gemini', 'antigravity', 'image-annotator-data');
 
-const storage = new AnnotatorStorage(DATA_DIR);
+const PDF_ASSETS_DIR = existsSync(join(HERE, 'pdf-assets'))
+  ? join(HERE, 'pdf-assets')
+  : join(HERE, '..', '..', 'dist', 'pdf-assets');
+
+const storage = new AnnotatorStorage(DATA_DIR, PDF_ASSETS_DIR);
 
 function resolveDefaultWorkspaceDir(): string {
+  const envDir = process.env.ANTIGRAVITY_WORKSPACE_ROOT || process.env.WORKSPACE_ROOT;
+  if (envDir && existsSync(envDir)) {
+    return resolve(envDir);
+  }
+
   const cwd = process.cwd();
   const normalized = cwd.replace(/\\/g, '/').toLowerCase();
+  const homeNorm = homedir().replace(/\\/g, '/').toLowerCase();
   if (
     existsSync(cwd) &&
+    normalized !== homeNorm &&
     !normalized.includes('/.gemini/config/plugins') &&
     !normalized.includes('/windows/system32')
   ) {
     return cwd;
   }
-  return '';
+
+  return storage.loadRememberedWorkspaceDir();
 }
 
 function readAppHtml(): string {
@@ -54,7 +66,7 @@ function readAppHtml(): string {
 const server = new McpServer(
   {
     name: 'image-annotator',
-    version: '0.1.0',
+    version: '0.2.0',
   },
   {
     capabilities: {
@@ -69,8 +81,8 @@ server.registerResource(
   'image-annotator-ui',
   APP_URI,
   {
-    title: '图片标注画板',
-    description: 'Interactive image annotation canvas for Google Antigravity',
+    title: '图片 / PDF 标注画板',
+    description: 'Interactive image & PDF annotation canvas for Google Antigravity',
     mimeType: APP_MIME,
     _meta: {
       ui: {
@@ -104,22 +116,26 @@ server.registerResource(
 );
 
 // Primary model + entrypoint tool (aux_pane + global)
-// NOTE: Entrypoint launches call with `{}` — every argument MUST be optional!
+// Entrypoint launches call with `{}` — every argument MUST be optional.
 server.registerTool(
   'open_annotator',
   {
-    title: '打开图片标注画板',
+    title: '打开图片 / PDF 标注画板',
     description:
-      '打开交互式图片标注画板（支持拖入图片、Ctrl+V 粘贴截图或载入本地/生成图片，使用画笔圈选、方框、椭圆、箭头、①②③编号批注与涂抹蒙版，并一键附到输入框或发送给 AI）。',
+      '打开交互式图片与 PDF 标注画板（支持拖入图片或 PDF、Ctrl+V 粘贴截图/路径或打开工作区文件，使用画笔圈选、方框、椭圆、箭头、①②③编号批注与涂抹蒙版，并一键附到输入框或发送给 AI）。',
     inputSchema: {
       imagePath: z
         .string()
         .optional()
-        .describe('可选：直接载入画板的本地图片路径'),
+        .describe('可选：直接载入画板的本地图片或 PDF 路径'),
+      filePath: z
+        .string()
+        .optional()
+        .describe('可选：imagePath 的别名，直接载入本地图片或 PDF 路径'),
       workspaceDir: z
         .string()
         .optional()
-        .describe('可选：用于浏览图片列表的工作区目录路径'),
+        .describe('可选：用于浏览图片与 PDF 列表的工作区目录路径'),
       prompt: z
         .string()
         .optional()
@@ -145,8 +161,9 @@ server.registerTool(
     },
   },
   async (args) => {
+    const requestedPath = args?.filePath || args?.imagePath;
     const initialImagePath =
-      args?.imagePath && existsSync(args.imagePath) ? resolve(args.imagePath) : '';
+      requestedPath && existsSync(requestedPath) ? resolve(requestedPath) : '';
     const workspaceDir =
       args?.workspaceDir && existsSync(args.workspaceDir)
         ? resolve(args.workspaceDir)
@@ -154,11 +171,15 @@ server.registerTool(
           ? dirname(initialImagePath)
           : resolveDefaultWorkspaceDir();
 
+    if (workspaceDir) {
+      storage.saveRememberedWorkspaceDir(workspaceDir);
+    }
+
     const lastSession = storage.loadLastSession();
 
     const textMsg = initialImagePath
-      ? `已在图片标注画板中准备载入图片：${initialImagePath}。请在画板中圈点标注后点击「附到输入框」或「直接发送」。`
-      : '已打开图片标注画板。可直接拖入图片、按 Ctrl+V 粘贴截图，或在右上角「工作区」中选择图片开始标注。';
+      ? `已在标注画板中准备载入文件：${initialImagePath}。请在画板中圈点标注后点击「附到输入框」或「直接发送」。`
+      : '已打开图片 / PDF 标注画板。可直接拖入图片或 PDF、按 Ctrl+V 粘贴截图/文件路径，或在「工作区」中选择文件开始标注。';
 
     return {
       content: [{ type: 'text', text: textMsg }],
@@ -180,10 +201,10 @@ const APP_ONLY_META = {
 };
 
 server.registerTool(
-  'app_list_workspace_images',
+  'app_list_workspace_files',
   {
-    title: 'List workspace images',
-    description: 'Scan a local directory for images',
+    title: 'List workspace images and PDFs',
+    description: 'Scan a local directory for supported images and PDF files',
     inputSchema: {
       dir: z.string().optional(),
       maxDepth: z.number().int().min(1).max(6).optional(),
@@ -195,36 +216,63 @@ server.registerTool(
     if (!targetDir) {
       return {
         content: [{ type: 'text', text: 'No workspace directory set' }],
-        structuredContent: { rootDir: '', images: [] },
+        structuredContent: { rootDir: '', files: [] },
       };
     }
-    const result = storage.listWorkspaceImages(targetDir, args?.maxDepth ?? 3, 150);
+    const result = storage.listWorkspaceFiles(targetDir, args?.maxDepth ?? 4, 300);
     return {
-      content: [{ type: 'text', text: `Found ${result.images.length} images` }],
+      content: [{ type: 'text', text: `Found ${result.files.length} files` }],
       structuredContent: result,
     };
   },
 );
 
+// Backwards-compatible alias
 server.registerTool(
-  'app_load_image',
+  'app_list_workspace_images',
   {
-    title: 'Load image file',
-    description: 'Read a local image as data URL along with any saved draft annotations',
+    title: 'List workspace images (compat)',
+    description: 'Scan a local directory for images and PDFs',
     inputSchema: {
-      imagePath: z.string(),
+      dir: z.string().optional(),
+      maxDepth: z.number().int().min(1).max(6).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const targetDir = args?.dir?.trim() || resolveDefaultWorkspaceDir();
+    if (!targetDir) {
+      return {
+        content: [{ type: 'text', text: 'No workspace directory set' }],
+        structuredContent: { rootDir: '', images: [], files: [] },
+      };
+    }
+    const result = storage.listWorkspaceFiles(targetDir, args?.maxDepth ?? 4, 300);
+    return {
+      content: [{ type: 'text', text: `Found ${result.files.length} files` }],
+      structuredContent: { rootDir: result.rootDir, files: result.files, images: result.files },
+    };
+  },
+);
+
+server.registerTool(
+  'app_load_file',
+  {
+    title: 'Load local image or PDF file',
+    description: 'Read a local image or PDF file (inline or chunked) along with saved draft annotations',
+    inputSchema: {
+      filePath: z.string(),
+      workspaceDir: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args) => {
     try {
-      const loaded = storage.loadImageFile(args.imagePath);
+      const wsDir = args.workspaceDir?.trim() || resolveDefaultWorkspaceDir();
+      const loaded = storage.loadFile(args.filePath, wsDir);
       return {
         content: [{ type: 'text', text: `Loaded ${loaded.name}` }],
-        structuredContent: {
-          ok: true,
-          ...loaded,
-        },
+        structuredContent: { ok: true, ...loaded },
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -238,19 +286,109 @@ server.registerTool(
 );
 
 server.registerTool(
-  'app_save_upload',
+  'app_read_file_chunk',
   {
-    title: 'Save uploaded source image',
-    description: 'Persist a dragged or pasted clean source image to plugin data storage',
+    title: 'Read binary file chunk',
+    description: 'Read one base64 chunk of a large image or PDF file',
     inputSchema: {
-      imageName: z.string(),
-      dataUrl: z.string(),
+      filePath: z.string(),
+      chunkIndex: z.number().int().min(0),
+      chunkSize: z.number().int().min(65536).max(8 * 1024 * 1024).optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args) => {
     try {
-      const saved = storage.saveUploadedSource(args.imageName, args.dataUrl);
+      const chunk = storage.readFileChunk(args.filePath, args.chunkIndex, args.chunkSize);
+      return {
+        content: [{ type: 'text', text: `Chunk ${args.chunkIndex}` }],
+        structuredContent: { ok: true, ...chunk },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: message }],
+        structuredContent: { ok: false, error: message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  'app_read_pdf_asset',
+  {
+    title: 'Read offline PDF CMap or standard font asset',
+    description: 'Serve bundled pdfjs-dist cmaps and standard_fonts over MCP without fetch()',
+    inputSchema: {
+      kind: z.enum(['cMapUrl', 'standardFontDataUrl']),
+      filename: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    try {
+      const base64 = storage.readPdfAsset(args.kind, args.filename);
+      return {
+        content: [{ type: 'text', text: `Loaded ${args.filename}` }],
+        structuredContent: { ok: true, base64 },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: message }],
+        structuredContent: { ok: false, error: message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  'app_load_draft',
+  {
+    title: 'Load annotation draft by key',
+    description: 'Load saved vector annotations for an image or a specific PDF page',
+    inputSchema: {
+      imageKey: z.string().optional(),
+      sourcePath: z.string().optional(),
+      pdfPage: z.number().int().min(1).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const key =
+      args.imageKey ||
+      (args.sourcePath
+        ? hashKey(
+            args.pdfPage
+              ? `${resolve(args.sourcePath).toLowerCase()}#page=${args.pdfPage}`
+              : resolve(args.sourcePath).toLowerCase(),
+          )
+        : '');
+    const draft = key ? storage.loadDraft(key) : null;
+    return {
+      content: [{ type: 'text', text: draft ? 'Draft found' : 'No draft' }],
+      structuredContent: { ok: true, imageKey: key, draft },
+    };
+  },
+);
+
+server.registerTool(
+  'app_save_upload',
+  {
+    title: 'Save uploaded source image or PDF',
+    description: 'Persist a dragged or pasted clean source file to plugin data storage',
+    inputSchema: {
+      imageName: z.string(),
+      dataUrl: z.string(),
+      mimeHint: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    try {
+      const saved = storage.saveUploadedSource(args.imageName, args.dataUrl, args.mimeHint);
       return {
         content: [{ type: 'text', text: `Saved ${saved.name}` }],
         structuredContent: { ok: true, ...saved },
@@ -292,6 +430,8 @@ server.registerTool(
       imageKey: z.string(),
       imageName: z.string(),
       originalPath: z.string().optional(),
+      pdfPage: z.number().int().min(1).optional(),
+      pdfTotalPages: z.number().int().min(1).optional(),
       width: z.number(),
       height: z.number(),
       annotations: z.array(AnnotationItemSchema),
@@ -305,6 +445,8 @@ server.registerTool(
       imageKey: args.imageKey,
       imageName: args.imageName,
       originalPath: args.originalPath,
+      pdfPage: args.pdfPage,
+      pdfTotalPages: args.pdfTotalPages,
       width: args.width,
       height: args.height,
       annotations: args.annotations,
@@ -341,11 +483,14 @@ server.registerTool(
   'app_export_annotation',
   {
     title: 'Export annotation package',
-    description: 'Save annotated PNG, optional clean original & mask PNG, and structured summary',
+    description: 'Save annotated PNG, clean original / PDF page PNG, optional mask PNG, and structured summary',
     inputSchema: {
       imageName: z.string(),
       originalPath: z.string().optional(),
       originalDataUrl: z.string().optional(),
+      sourcePdfPath: z.string().optional(),
+      pdfPage: z.number().int().min(1).optional(),
+      pdfTotalPages: z.number().int().min(1).optional(),
       annotatedDataUrl: z.string(),
       maskDataUrl: z.string().optional(),
       width: z.number(),

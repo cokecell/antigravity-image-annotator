@@ -36708,14 +36708,50 @@ var StdioServerTransport = class {
 // src/server/storage.ts
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   statSync,
   writeFileSync
 } from "node:fs";
-import { basename, dirname, extname, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+
+// src/shared/types.ts
+function normalizeDroppedPath(raw) {
+  let s = raw.trim();
+  if (!s) return "";
+  if (s.startsWith('"') && s.endsWith('"') || s.startsWith("'") && s.endsWith("'") || s.startsWith("<") && s.endsWith(">")) {
+    s = s.slice(1, -1).trim();
+  }
+  if (s.startsWith("@") && !s.startsWith("@@")) {
+    s = s.slice(1).trim();
+  }
+  if (!s.includes(":\\") && s.includes("\\ ")) {
+    s = s.replace(/\\ /g, " ");
+  }
+  if (/^file:\/\//i.test(s)) {
+    s = s.split(/[?#]/)[0];
+    let rest = s.replace(/^file:\/\//i, "");
+    if (/^localhost\//i.test(rest)) {
+      rest = rest.slice("localhost".length);
+    }
+    try {
+      rest = decodeURIComponent(rest);
+    } catch {
+    }
+    if (/^\/[a-zA-Z]:[\\/]/.test(rest)) {
+      rest = rest.slice(1);
+    }
+    return rest;
+  }
+  return s;
+}
+
+// src/server/storage.ts
 var IMAGE_MIME_MAP = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -36724,6 +36760,7 @@ var IMAGE_MIME_MAP = {
   ".gif": "image/gif",
   ".bmp": "image/bmp"
 };
+var PDF_MIME = "application/pdf";
 var IGNORED_DIRS = /* @__PURE__ */ new Set([
   ".git",
   "node_modules",
@@ -36769,6 +36806,9 @@ var TYPE_LABEL_ZH = {
   text: "\u6587\u5B57\u6279\u6CE8",
   mask: "\u6D82\u62B9\u91CD\u7ED8\u8499\u7248"
 };
+var INLINE_MAX_BYTES = 5 * 1024 * 1024;
+var CHUNK_SIZE = 2 * 1024 * 1024;
+var MAX_FILE_BYTES = 120 * 1024 * 1024;
 function formatCircledNumber(num) {
   if (num >= 1 && num <= CIRCLED_NUMS.length) return CIRCLED_NUMS[num - 1];
   return `#${num}`;
@@ -36778,7 +36818,7 @@ function hashKey(input2) {
 }
 function sanitizeSlug(name) {
   const base = basename(name, extname(name)).replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/\s+/g, "_").slice(0, 48);
-  return base || "image";
+  return base || "file";
 }
 function parseDataUrl(dataUrl) {
   const match = /^data:([^;,]+);base64,(.+)$/s.exec(dataUrl);
@@ -36791,7 +36831,8 @@ function parseDataUrl(dataUrl) {
     "image/jpeg": ".jpg",
     "image/webp": ".webp",
     "image/gif": ".gif",
-    "image/bmp": ".bmp"
+    "image/bmp": ".bmp",
+    "application/pdf": ".pdf"
   };
   return {
     mime,
@@ -36804,11 +36845,15 @@ var AnnotatorStorage = class {
   draftsDir;
   uploadsDir;
   exportsDir;
-  constructor(dataDir) {
+  settingsFile;
+  pdfAssetsDir;
+  constructor(dataDir, pdfAssetsDir) {
     this.dataDir = resolve(dataDir);
     this.draftsDir = join(this.dataDir, "drafts");
     this.uploadsDir = join(this.dataDir, "uploads");
     this.exportsDir = join(this.dataDir, "exports");
+    this.settingsFile = join(this.dataDir, "settings.json");
+    this.pdfAssetsDir = resolve(pdfAssetsDir);
     this.ensureDirs();
   }
   ensureDirs() {
@@ -36818,14 +36863,65 @@ var AnnotatorStorage = class {
       }
     }
   }
-  listWorkspaceImages(rootDir, maxDepth = 3, maxFiles = 120) {
+  saveRememberedWorkspaceDir(dir) {
+    const clean = dir.trim();
+    if (!clean || !existsSync(clean)) return;
+    try {
+      this.ensureDirs();
+      writeFileSync(
+        this.settingsFile,
+        JSON.stringify({ lastWorkspaceDir: resolve(clean), updatedAt: (/* @__PURE__ */ new Date()).toISOString() }, null, 2),
+        "utf8"
+      );
+    } catch {
+    }
+  }
+  loadRememberedWorkspaceDir() {
+    if (!existsSync(this.settingsFile)) return "";
+    try {
+      const data = JSON.parse(readFileSync(this.settingsFile, "utf8"));
+      if (data.lastWorkspaceDir && existsSync(data.lastWorkspaceDir)) {
+        return data.lastWorkspaceDir;
+      }
+    } catch {
+    }
+    return "";
+  }
+  /**
+   * Resolve a path or file:// URI dropped from Antigravity workspace, Explorer, or clipboard.
+   */
+  resolveInputFilePath(rawPath, workspaceDir) {
+    const norm = normalizeDroppedPath(rawPath);
+    if (!norm) {
+      throw new Error("\u6587\u4EF6\u8DEF\u5F84\u4E3A\u7A7A");
+    }
+    const candidates = [];
+    if (isAbsolute(norm)) {
+      candidates.push(resolve(norm));
+    } else {
+      if (workspaceDir && existsSync(workspaceDir)) {
+        candidates.push(resolve(workspaceDir, norm));
+      }
+      const remembered = this.loadRememberedWorkspaceDir();
+      if (remembered && remembered !== workspaceDir) {
+        candidates.push(resolve(remembered, norm));
+      }
+      candidates.push(resolve(norm));
+    }
+    for (const cand of candidates) {
+      if (existsSync(cand)) return cand;
+    }
+    throw new Error(`\u627E\u4E0D\u5230\u6587\u4EF6: ${norm}`);
+  }
+  listWorkspaceFiles(rootDir, maxDepth = 4, maxFiles = 300) {
     const resolvedRoot = resolve(rootDir);
     if (!existsSync(resolvedRoot)) {
-      return { rootDir: resolvedRoot, images: [] };
+      return { rootDir: resolvedRoot, files: [] };
     }
-    const images = [];
+    this.saveRememberedWorkspaceDir(resolvedRoot);
+    const files = [];
     const walk = (dir, depth) => {
-      if (depth > maxDepth || images.length >= maxFiles) return;
+      if (depth > maxDepth || files.length >= maxFiles) return;
       let entries;
       try {
         entries = readdirSync(dir, { withFileTypes: true });
@@ -36833,7 +36929,7 @@ var AnnotatorStorage = class {
         return;
       }
       for (const entry of entries) {
-        if (images.length >= maxFiles) break;
+        if (files.length >= maxFiles) break;
         const name = entry.name;
         if (name.startsWith(".") || IGNORED_DIRS.has(name)) continue;
         const fullPath = join(dir, name);
@@ -36842,16 +36938,20 @@ var AnnotatorStorage = class {
           continue;
         }
         const ext = extname(name).toLowerCase();
-        if (!IMAGE_MIME_MAP[ext]) continue;
+        let kind = null;
+        if (ext === ".pdf") kind = "pdf";
+        else if (IMAGE_MIME_MAP[ext]) kind = "image";
+        if (!kind) continue;
         try {
           const st = statSync(fullPath);
           const relPath = relative(resolvedRoot, fullPath);
           const parentFolder = dirname(relPath);
-          images.push({
+          files.push({
             path: fullPath,
             relPath,
             name,
             folder: parentFolder === "." ? "" : parentFolder,
+            kind,
             size: st.size,
             mtimeMs: st.mtimeMs
           });
@@ -36860,56 +36960,125 @@ var AnnotatorStorage = class {
       }
     };
     walk(resolvedRoot, 0);
-    images.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    return { rootDir: resolvedRoot, images };
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return { rootDir: resolvedRoot, files };
   }
-  loadImageFile(imagePath) {
-    const fullPath = resolve(imagePath);
-    if (!existsSync(fullPath)) {
-      throw new Error(`\u627E\u4E0D\u5230\u56FE\u7247\u6587\u4EF6: ${fullPath}`);
-    }
+  loadFile(rawPath, workspaceDir) {
+    const fullPath = this.resolveInputFilePath(rawPath, workspaceDir);
     const st = statSync(fullPath);
     if (!st.isFile()) {
       throw new Error(`\u76EE\u6807\u4E0D\u662F\u6587\u4EF6: ${fullPath}`);
     }
-    const maxBytes = 35 * 1024 * 1024;
-    if (st.size > maxBytes) {
-      throw new Error(`\u56FE\u7247\u8D85\u8FC7 35MB \u9650\u5236 (${(st.size / (1024 * 1024)).toFixed(1)} MB)`);
+    if (st.size > MAX_FILE_BYTES) {
+      throw new Error(`\u6587\u4EF6\u8D85\u8FC7 120MB \u9650\u5236 (${(st.size / (1024 * 1024)).toFixed(1)} MB)`);
     }
     const ext = extname(fullPath).toLowerCase();
-    const mime = IMAGE_MIME_MAP[ext];
+    const isPdf = ext === ".pdf";
+    const mime = isPdf ? PDF_MIME : IMAGE_MIME_MAP[ext];
     if (!mime) {
-      throw new Error(`\u4E0D\u652F\u6301\u7684\u56FE\u7247\u683C\u5F0F: ${ext || "(\u65E0\u6269\u5C55\u540D)"}`);
+      throw new Error(`\u4E0D\u652F\u6301\u7684\u6587\u4EF6\u683C\u5F0F: ${ext || "(\u65E0\u6269\u5C55\u540D)"}\uFF08\u652F\u6301 PNG/JPG/WebP/GIF/BMP/PDF\uFF09`);
+    }
+    const kind = isPdf ? "pdf" : "image";
+    const imageKey = hashKey(fullPath.toLowerCase());
+    const draft = isPdf ? this.loadDraft(hashKey(`${fullPath.toLowerCase()}#page=1`)) : this.loadDraft(imageKey);
+    if (st.size > INLINE_MAX_BYTES) {
+      const totalChunks = Math.ceil(st.size / CHUNK_SIZE);
+      return {
+        kind,
+        path: fullPath,
+        name: basename(fullPath),
+        mime,
+        size: st.size,
+        imageKey,
+        chunked: true,
+        chunkSize: CHUNK_SIZE,
+        totalChunks,
+        draft
+      };
     }
     const buf = readFileSync(fullPath);
-    const dataUrl = `data:${mime};base64,${buf.toString("base64")}`;
-    const imageKey = hashKey(fullPath.toLowerCase());
-    const draft = this.loadDraft(imageKey);
+    const base643 = buf.toString("base64");
     return {
+      kind,
       path: fullPath,
       name: basename(fullPath),
       mime,
       size: st.size,
-      dataUrl,
       imageKey,
+      chunked: false,
+      base64: isPdf ? base643 : void 0,
+      dataUrl: isPdf ? void 0 : `data:${mime};base64,${base643}`,
       draft
     };
   }
-  saveUploadedSource(imageName, dataUrl) {
+  readFileChunk(rawPath, chunkIndex, chunkSize = CHUNK_SIZE) {
+    const fullPath = resolve(rawPath);
+    if (!existsSync(fullPath)) {
+      throw new Error(`\u6587\u4EF6\u4E0D\u5B58\u5728: ${fullPath}`);
+    }
+    const st = statSync(fullPath);
+    const offset = chunkIndex * chunkSize;
+    if (offset < 0 || offset >= st.size) {
+      throw new Error(`\u5206\u7247\u7D22\u5F15\u8D8A\u754C: ${chunkIndex}`);
+    }
+    const len = Math.min(chunkSize, st.size - offset);
+    const buf = Buffer.allocUnsafe(len);
+    const fd = openSync(fullPath, "r");
+    try {
+      readSync(fd, buf, 0, len, offset);
+    } finally {
+      closeSync(fd);
+    }
+    return {
+      chunkIndex,
+      base64: buf.toString("base64"),
+      byteLength: len
+    };
+  }
+  readPdfAsset(kind, filename) {
+    const subDir = kind === "cMapUrl" ? "cmaps" : "standard_fonts";
+    const baseDir = resolve(this.pdfAssetsDir, subDir);
+    const safeName = basename(filename);
+    const target = resolve(baseDir, safeName);
+    if (!target.startsWith(baseDir) || !existsSync(target)) {
+      throw new Error(`PDF asset not found: ${subDir}/${safeName}`);
+    }
+    return readFileSync(target).toString("base64");
+  }
+  saveUploadedSource(fileName, dataUrlOrBase64, mimeHint) {
     this.ensureDirs();
-    const { ext, buffer } = parseDataUrl(dataUrl);
+    let buffer;
+    let ext;
+    let kind;
+    if (dataUrlOrBase64.startsWith("data:")) {
+      const parsed = parseDataUrl(dataUrlOrBase64);
+      buffer = parsed.buffer;
+      ext = parsed.ext;
+      kind = parsed.mime === PDF_MIME ? "pdf" : "image";
+    } else {
+      buffer = Buffer.from(dataUrlOrBase64, "base64");
+      const lowerExt = extname(fileName).toLowerCase();
+      if (mimeHint === PDF_MIME || lowerExt === ".pdf") {
+        ext = ".pdf";
+        kind = "pdf";
+      } else {
+        ext = IMAGE_MIME_MAP[lowerExt] ? lowerExt : ".png";
+        kind = "image";
+      }
+    }
     const contentHash = createHash("sha1").update(buffer).digest("hex").slice(0, 12);
-    const slug = sanitizeSlug(imageName);
-    const fileName = `${slug}_${contentHash}${ext}`;
-    const originalPath = join(this.uploadsDir, fileName);
+    const slug = sanitizeSlug(fileName);
+    const outName = `${slug}_${contentHash}${ext}`;
+    const originalPath = join(this.uploadsDir, outName);
     if (!existsSync(originalPath)) {
       writeFileSync(originalPath, buffer);
     }
     return {
       originalPath,
       imageKey: hashKey(originalPath.toLowerCase()),
-      name: imageName || fileName,
-      size: buffer.length
+      name: fileName || outName,
+      size: buffer.length,
+      kind
     };
   }
   saveDraft(draft) {
@@ -36925,6 +37094,8 @@ var AnnotatorStorage = class {
           imageKey: safeKey,
           originalPath: payload.originalPath,
           imageName: payload.imageName,
+          pdfPage: payload.pdfPage,
+          pdfTotalPages: payload.pdfTotalPages,
           updatedAt
         },
         null,
@@ -36962,19 +37133,22 @@ var AnnotatorStorage = class {
     const now = /* @__PURE__ */ new Date();
     const pad = (n) => String(n).padStart(2, "0");
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const pageSuffix = params.pdfPage ? `_p${params.pdfPage}` : "";
     const slug = sanitizeSlug(params.imageName);
-    const exportId = `${stamp}_${slug}`;
+    const exportId = `${stamp}_${slug}${pageSuffix}`;
     const exportDir = join(this.exportsDir, exportId);
     mkdirSync(exportDir, { recursive: true });
-    let originalPath = params.originalPath ? resolve(params.originalPath) : "";
-    if (!originalPath || !existsSync(originalPath)) {
-      if (params.originalDataUrl) {
-        const parsed = parseDataUrl(params.originalDataUrl);
-        originalPath = join(exportDir, `original${parsed.ext}`);
-        writeFileSync(originalPath, parsed.buffer);
-      } else {
-        originalPath = "";
-      }
+    let originalPath = "";
+    const isPdfSource = Boolean(params.sourcePdfPath || params.pdfPage);
+    if (!isPdfSource && params.originalPath && existsSync(params.originalPath)) {
+      originalPath = resolve(params.originalPath);
+    } else if (params.originalDataUrl) {
+      const parsed = parseDataUrl(params.originalDataUrl);
+      const origName = params.pdfPage ? `page_${params.pdfPage}_original${parsed.ext}` : `original${parsed.ext}`;
+      originalPath = join(exportDir, origName);
+      writeFileSync(originalPath, parsed.buffer);
+    } else if (params.originalPath && existsSync(params.originalPath)) {
+      originalPath = resolve(params.originalPath);
     }
     const annotatedParsed = parseDataUrl(params.annotatedDataUrl);
     const annotatedPath = join(exportDir, `annotated${annotatedParsed.ext}`);
@@ -36985,11 +37159,15 @@ var AnnotatorStorage = class {
       maskPath = join(exportDir, "mask.png");
       writeFileSync(maskPath, maskParsed.buffer);
     }
+    const sourcePdfPath = params.sourcePdfPath && existsSync(params.sourcePdfPath) ? resolve(params.sourcePdfPath) : void 0;
     const markdownSummary = buildAnnotationMarkdown({
       imageName: params.imageName,
       width: params.width,
       height: params.height,
       originalPath,
+      sourcePdfPath,
+      pdfPage: params.pdfPage,
+      pdfTotalPages: params.pdfTotalPages,
       annotatedPath,
       maskPath,
       annotations: params.annotations,
@@ -37006,6 +37184,9 @@ var AnnotatorStorage = class {
           width: params.width,
           height: params.height,
           originalPath,
+          sourcePdfPath: sourcePdfPath ?? null,
+          pdfPage: params.pdfPage ?? null,
+          pdfTotalPages: params.pdfTotalPages ?? null,
           annotatedPath,
           maskPath: maskPath ?? null,
           summaryNote: params.summaryNote?.trim() || "",
@@ -37019,11 +37200,16 @@ var AnnotatorStorage = class {
     const markdownPath = join(exportDir, "annotations.md");
     writeFileSync(markdownPath, markdownSummary, "utf8");
     const count = params.annotations.length;
-    const label = `\u6807\u6CE8\u56FE: ${params.imageName}${count > 0 ? ` (${count}\u5904\u6279\u6CE8)` : ""}`;
+    const pageTag = params.pdfPage ? `P${params.pdfPage}` : "";
+    const metaParts = [pageTag, count > 0 ? `${count}\u5904\u6279\u6CE8` : ""].filter(Boolean).join(" \xB7 ");
+    const label = `\u6807\u6CE8: ${params.imageName}${metaParts ? ` (${metaParts})` : ""}`;
     return {
       exportId,
       exportDir,
       originalPath,
+      sourcePdfPath,
+      pdfPage: params.pdfPage,
+      pdfTotalPages: params.pdfTotalPages,
       annotatedPath,
       maskPath,
       jsonPath,
@@ -37035,11 +37221,17 @@ var AnnotatorStorage = class {
   }
 };
 function buildAnnotationMarkdown(input2) {
+  const pageInfo = input2.pdfPage ? ` \xB7 \u7B2C ${input2.pdfPage}${input2.pdfTotalPages ? ` / ${input2.pdfTotalPages}` : ""} \u9875` : "";
   const lines = [
     "[Image Annotation Package]",
-    `- \u56FE\u7247\u540D\u79F0: ${input2.imageName} (${input2.width}\xD7${input2.height})`,
-    `- \u6807\u6CE8\u5408\u6210\u56FE (\u542B\u5708\u9009/\u7BAD\u5934/\u7F16\u53F7\uFF0C\u8BF7\u5148\u8C03\u7528 read_file \u9AD8\u6E05\u67E5\u770B): ${input2.annotatedPath}`
+    `- \u6587\u4EF6\u540D\u79F0: ${input2.imageName}${pageInfo} (${input2.width}\xD7${input2.height})`
   ];
+  if (input2.sourcePdfPath) {
+    lines.push(`- \u6E90 PDF \u6587\u4EF6: ${input2.sourcePdfPath}${pageInfo}`);
+  }
+  lines.push(
+    `- \u6807\u6CE8\u5408\u6210\u56FE (\u542B\u5708\u9009/\u7BAD\u5934/\u7F16\u53F7\uFF0C\u8BF7\u5148\u8C03\u7528 read_file \u9AD8\u6E05\u67E5\u770B): ${input2.annotatedPath}`
+  );
   if (input2.originalPath) {
     lines.push(
       `- \u5E72\u51C0\u539F\u56FE (\u65E0\u6807\u8BB0\u5E95\u56FE\uFF0C\u5982\u9700\u91CD\u7ED8\u6216\u5C40\u90E8\u4FEE\u6539\u8BF7\u4EE5\u6B64\u56FE\u4E3A\u6E90\u56FE): ${input2.originalPath}`
@@ -37080,14 +37272,20 @@ function getCliArg(prefix) {
 }
 var HERE = dirname2(fileURLToPath(import.meta.url));
 var DATA_DIR = getCliArg("--data-dir=") || process.env.PLUGIN_DATA || join2(homedir(), ".gemini", "antigravity", "image-annotator-data");
-var storage = new AnnotatorStorage(DATA_DIR);
+var PDF_ASSETS_DIR = existsSync2(join2(HERE, "pdf-assets")) ? join2(HERE, "pdf-assets") : join2(HERE, "..", "..", "dist", "pdf-assets");
+var storage = new AnnotatorStorage(DATA_DIR, PDF_ASSETS_DIR);
 function resolveDefaultWorkspaceDir() {
+  const envDir = process.env.ANTIGRAVITY_WORKSPACE_ROOT || process.env.WORKSPACE_ROOT;
+  if (envDir && existsSync2(envDir)) {
+    return resolve2(envDir);
+  }
   const cwd = process.cwd();
   const normalized = cwd.replace(/\\/g, "/").toLowerCase();
-  if (existsSync2(cwd) && !normalized.includes("/.gemini/config/plugins") && !normalized.includes("/windows/system32")) {
+  const homeNorm = homedir().replace(/\\/g, "/").toLowerCase();
+  if (existsSync2(cwd) && normalized !== homeNorm && !normalized.includes("/.gemini/config/plugins") && !normalized.includes("/windows/system32")) {
     return cwd;
   }
-  return "";
+  return storage.loadRememberedWorkspaceDir();
 }
 function readAppHtml() {
   const candidates = [
@@ -37105,7 +37303,7 @@ function readAppHtml() {
 var server = new McpServer(
   {
     name: "image-annotator",
-    version: "0.1.0"
+    version: "0.2.0"
   },
   {
     capabilities: {
@@ -37118,8 +37316,8 @@ server.registerResource(
   "image-annotator-ui",
   APP_URI,
   {
-    title: "\u56FE\u7247\u6807\u6CE8\u753B\u677F",
-    description: "Interactive image annotation canvas for Google Antigravity",
+    title: "\u56FE\u7247 / PDF \u6807\u6CE8\u753B\u677F",
+    description: "Interactive image & PDF annotation canvas for Google Antigravity",
     mimeType: APP_MIME,
     _meta: {
       ui: {
@@ -37154,11 +37352,12 @@ server.registerResource(
 server.registerTool(
   "open_annotator",
   {
-    title: "\u6253\u5F00\u56FE\u7247\u6807\u6CE8\u753B\u677F",
-    description: "\u6253\u5F00\u4EA4\u4E92\u5F0F\u56FE\u7247\u6807\u6CE8\u753B\u677F\uFF08\u652F\u6301\u62D6\u5165\u56FE\u7247\u3001Ctrl+V \u7C98\u8D34\u622A\u56FE\u6216\u8F7D\u5165\u672C\u5730/\u751F\u6210\u56FE\u7247\uFF0C\u4F7F\u7528\u753B\u7B14\u5708\u9009\u3001\u65B9\u6846\u3001\u692D\u5706\u3001\u7BAD\u5934\u3001\u2460\u2461\u2462\u7F16\u53F7\u6279\u6CE8\u4E0E\u6D82\u62B9\u8499\u7248\uFF0C\u5E76\u4E00\u952E\u9644\u5230\u8F93\u5165\u6846\u6216\u53D1\u9001\u7ED9 AI\uFF09\u3002",
+    title: "\u6253\u5F00\u56FE\u7247 / PDF \u6807\u6CE8\u753B\u677F",
+    description: "\u6253\u5F00\u4EA4\u4E92\u5F0F\u56FE\u7247\u4E0E PDF \u6807\u6CE8\u753B\u677F\uFF08\u652F\u6301\u62D6\u5165\u56FE\u7247\u6216 PDF\u3001Ctrl+V \u7C98\u8D34\u622A\u56FE/\u8DEF\u5F84\u6216\u6253\u5F00\u5DE5\u4F5C\u533A\u6587\u4EF6\uFF0C\u4F7F\u7528\u753B\u7B14\u5708\u9009\u3001\u65B9\u6846\u3001\u692D\u5706\u3001\u7BAD\u5934\u3001\u2460\u2461\u2462\u7F16\u53F7\u6279\u6CE8\u4E0E\u6D82\u62B9\u8499\u7248\uFF0C\u5E76\u4E00\u952E\u9644\u5230\u8F93\u5165\u6846\u6216\u53D1\u9001\u7ED9 AI\uFF09\u3002",
     inputSchema: {
-      imagePath: external_exports.string().optional().describe("\u53EF\u9009\uFF1A\u76F4\u63A5\u8F7D\u5165\u753B\u677F\u7684\u672C\u5730\u56FE\u7247\u8DEF\u5F84"),
-      workspaceDir: external_exports.string().optional().describe("\u53EF\u9009\uFF1A\u7528\u4E8E\u6D4F\u89C8\u56FE\u7247\u5217\u8868\u7684\u5DE5\u4F5C\u533A\u76EE\u5F55\u8DEF\u5F84"),
+      imagePath: external_exports.string().optional().describe("\u53EF\u9009\uFF1A\u76F4\u63A5\u8F7D\u5165\u753B\u677F\u7684\u672C\u5730\u56FE\u7247\u6216 PDF \u8DEF\u5F84"),
+      filePath: external_exports.string().optional().describe("\u53EF\u9009\uFF1AimagePath \u7684\u522B\u540D\uFF0C\u76F4\u63A5\u8F7D\u5165\u672C\u5730\u56FE\u7247\u6216 PDF \u8DEF\u5F84"),
+      workspaceDir: external_exports.string().optional().describe("\u53EF\u9009\uFF1A\u7528\u4E8E\u6D4F\u89C8\u56FE\u7247\u4E0E PDF \u5217\u8868\u7684\u5DE5\u4F5C\u533A\u76EE\u5F55\u8DEF\u5F84"),
       prompt: external_exports.string().optional().describe("\u53EF\u9009\uFF1A\u9884\u586B\u5230\u753B\u677F\u5E95\u90E8\u7684\u521D\u59CB\u8BF4\u660E\u6587\u5B57")
     },
     _meta: {
@@ -37181,10 +37380,14 @@ server.registerTool(
     }
   },
   async (args) => {
-    const initialImagePath = args?.imagePath && existsSync2(args.imagePath) ? resolve2(args.imagePath) : "";
+    const requestedPath = args?.filePath || args?.imagePath;
+    const initialImagePath = requestedPath && existsSync2(requestedPath) ? resolve2(requestedPath) : "";
     const workspaceDir = args?.workspaceDir && existsSync2(args.workspaceDir) ? resolve2(args.workspaceDir) : initialImagePath ? dirname2(initialImagePath) : resolveDefaultWorkspaceDir();
+    if (workspaceDir) {
+      storage.saveRememberedWorkspaceDir(workspaceDir);
+    }
     const lastSession = storage.loadLastSession();
-    const textMsg = initialImagePath ? `\u5DF2\u5728\u56FE\u7247\u6807\u6CE8\u753B\u677F\u4E2D\u51C6\u5907\u8F7D\u5165\u56FE\u7247\uFF1A${initialImagePath}\u3002\u8BF7\u5728\u753B\u677F\u4E2D\u5708\u70B9\u6807\u6CE8\u540E\u70B9\u51FB\u300C\u9644\u5230\u8F93\u5165\u6846\u300D\u6216\u300C\u76F4\u63A5\u53D1\u9001\u300D\u3002` : "\u5DF2\u6253\u5F00\u56FE\u7247\u6807\u6CE8\u753B\u677F\u3002\u53EF\u76F4\u63A5\u62D6\u5165\u56FE\u7247\u3001\u6309 Ctrl+V \u7C98\u8D34\u622A\u56FE\uFF0C\u6216\u5728\u53F3\u4E0A\u89D2\u300C\u5DE5\u4F5C\u533A\u300D\u4E2D\u9009\u62E9\u56FE\u7247\u5F00\u59CB\u6807\u6CE8\u3002";
+    const textMsg = initialImagePath ? `\u5DF2\u5728\u6807\u6CE8\u753B\u677F\u4E2D\u51C6\u5907\u8F7D\u5165\u6587\u4EF6\uFF1A${initialImagePath}\u3002\u8BF7\u5728\u753B\u677F\u4E2D\u5708\u70B9\u6807\u6CE8\u540E\u70B9\u51FB\u300C\u9644\u5230\u8F93\u5165\u6846\u300D\u6216\u300C\u76F4\u63A5\u53D1\u9001\u300D\u3002` : "\u5DF2\u6253\u5F00\u56FE\u7247 / PDF \u6807\u6CE8\u753B\u677F\u3002\u53EF\u76F4\u63A5\u62D6\u5165\u56FE\u7247\u6216 PDF\u3001\u6309 Ctrl+V \u7C98\u8D34\u622A\u56FE/\u6587\u4EF6\u8DEF\u5F84\uFF0C\u6216\u5728\u300C\u5DE5\u4F5C\u533A\u300D\u4E2D\u9009\u62E9\u6587\u4EF6\u5F00\u59CB\u6807\u6CE8\u3002";
     return {
       content: [{ type: "text", text: textMsg }],
       structuredContent: {
@@ -37202,10 +37405,10 @@ var APP_ONLY_META = {
   }
 };
 server.registerTool(
-  "app_list_workspace_images",
+  "app_list_workspace_files",
   {
-    title: "List workspace images",
-    description: "Scan a local directory for images",
+    title: "List workspace images and PDFs",
+    description: "Scan a local directory for supported images and PDF files",
     inputSchema: {
       dir: external_exports.string().optional(),
       maxDepth: external_exports.number().int().min(1).max(6).optional()
@@ -37217,35 +37420,60 @@ server.registerTool(
     if (!targetDir) {
       return {
         content: [{ type: "text", text: "No workspace directory set" }],
-        structuredContent: { rootDir: "", images: [] }
+        structuredContent: { rootDir: "", files: [] }
       };
     }
-    const result = storage.listWorkspaceImages(targetDir, args?.maxDepth ?? 3, 150);
+    const result = storage.listWorkspaceFiles(targetDir, args?.maxDepth ?? 4, 300);
     return {
-      content: [{ type: "text", text: `Found ${result.images.length} images` }],
+      content: [{ type: "text", text: `Found ${result.files.length} files` }],
       structuredContent: result
     };
   }
 );
 server.registerTool(
-  "app_load_image",
+  "app_list_workspace_images",
   {
-    title: "Load image file",
-    description: "Read a local image as data URL along with any saved draft annotations",
+    title: "List workspace images (compat)",
+    description: "Scan a local directory for images and PDFs",
     inputSchema: {
-      imagePath: external_exports.string()
+      dir: external_exports.string().optional(),
+      maxDepth: external_exports.number().int().min(1).max(6).optional()
+    },
+    _meta: APP_ONLY_META
+  },
+  async (args) => {
+    const targetDir = args?.dir?.trim() || resolveDefaultWorkspaceDir();
+    if (!targetDir) {
+      return {
+        content: [{ type: "text", text: "No workspace directory set" }],
+        structuredContent: { rootDir: "", images: [], files: [] }
+      };
+    }
+    const result = storage.listWorkspaceFiles(targetDir, args?.maxDepth ?? 4, 300);
+    return {
+      content: [{ type: "text", text: `Found ${result.files.length} files` }],
+      structuredContent: { rootDir: result.rootDir, files: result.files, images: result.files }
+    };
+  }
+);
+server.registerTool(
+  "app_load_file",
+  {
+    title: "Load local image or PDF file",
+    description: "Read a local image or PDF file (inline or chunked) along with saved draft annotations",
+    inputSchema: {
+      filePath: external_exports.string(),
+      workspaceDir: external_exports.string().optional()
     },
     _meta: APP_ONLY_META
   },
   async (args) => {
     try {
-      const loaded = storage.loadImageFile(args.imagePath);
+      const wsDir = args.workspaceDir?.trim() || resolveDefaultWorkspaceDir();
+      const loaded = storage.loadFile(args.filePath, wsDir);
       return {
         content: [{ type: "text", text: `Loaded ${loaded.name}` }],
-        structuredContent: {
-          ok: true,
-          ...loaded
-        }
+        structuredContent: { ok: true, ...loaded }
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -37258,19 +37486,100 @@ server.registerTool(
   }
 );
 server.registerTool(
-  "app_save_upload",
+  "app_read_file_chunk",
   {
-    title: "Save uploaded source image",
-    description: "Persist a dragged or pasted clean source image to plugin data storage",
+    title: "Read binary file chunk",
+    description: "Read one base64 chunk of a large image or PDF file",
     inputSchema: {
-      imageName: external_exports.string(),
-      dataUrl: external_exports.string()
+      filePath: external_exports.string(),
+      chunkIndex: external_exports.number().int().min(0),
+      chunkSize: external_exports.number().int().min(65536).max(8 * 1024 * 1024).optional()
     },
     _meta: APP_ONLY_META
   },
   async (args) => {
     try {
-      const saved = storage.saveUploadedSource(args.imageName, args.dataUrl);
+      const chunk = storage.readFileChunk(args.filePath, args.chunkIndex, args.chunkSize);
+      return {
+        content: [{ type: "text", text: `Chunk ${args.chunkIndex}` }],
+        structuredContent: { ok: true, ...chunk }
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: "text", text: message }],
+        structuredContent: { ok: false, error: message }
+      };
+    }
+  }
+);
+server.registerTool(
+  "app_read_pdf_asset",
+  {
+    title: "Read offline PDF CMap or standard font asset",
+    description: "Serve bundled pdfjs-dist cmaps and standard_fonts over MCP without fetch()",
+    inputSchema: {
+      kind: external_exports.enum(["cMapUrl", "standardFontDataUrl"]),
+      filename: external_exports.string()
+    },
+    _meta: APP_ONLY_META
+  },
+  async (args) => {
+    try {
+      const base643 = storage.readPdfAsset(args.kind, args.filename);
+      return {
+        content: [{ type: "text", text: `Loaded ${args.filename}` }],
+        structuredContent: { ok: true, base64: base643 }
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: "text", text: message }],
+        structuredContent: { ok: false, error: message }
+      };
+    }
+  }
+);
+server.registerTool(
+  "app_load_draft",
+  {
+    title: "Load annotation draft by key",
+    description: "Load saved vector annotations for an image or a specific PDF page",
+    inputSchema: {
+      imageKey: external_exports.string().optional(),
+      sourcePath: external_exports.string().optional(),
+      pdfPage: external_exports.number().int().min(1).optional()
+    },
+    _meta: APP_ONLY_META
+  },
+  async (args) => {
+    const key = args.imageKey || (args.sourcePath ? hashKey(
+      args.pdfPage ? `${resolve2(args.sourcePath).toLowerCase()}#page=${args.pdfPage}` : resolve2(args.sourcePath).toLowerCase()
+    ) : "");
+    const draft = key ? storage.loadDraft(key) : null;
+    return {
+      content: [{ type: "text", text: draft ? "Draft found" : "No draft" }],
+      structuredContent: { ok: true, imageKey: key, draft }
+    };
+  }
+);
+server.registerTool(
+  "app_save_upload",
+  {
+    title: "Save uploaded source image or PDF",
+    description: "Persist a dragged or pasted clean source file to plugin data storage",
+    inputSchema: {
+      imageName: external_exports.string(),
+      dataUrl: external_exports.string(),
+      mimeHint: external_exports.string().optional()
+    },
+    _meta: APP_ONLY_META
+  },
+  async (args) => {
+    try {
+      const saved = storage.saveUploadedSource(args.imageName, args.dataUrl, args.mimeHint);
       return {
         content: [{ type: "text", text: `Saved ${saved.name}` }],
         structuredContent: { ok: true, ...saved }
@@ -37310,6 +37619,8 @@ server.registerTool(
       imageKey: external_exports.string(),
       imageName: external_exports.string(),
       originalPath: external_exports.string().optional(),
+      pdfPage: external_exports.number().int().min(1).optional(),
+      pdfTotalPages: external_exports.number().int().min(1).optional(),
       width: external_exports.number(),
       height: external_exports.number(),
       annotations: external_exports.array(AnnotationItemSchema),
@@ -37323,6 +37634,8 @@ server.registerTool(
       imageKey: args.imageKey,
       imageName: args.imageName,
       originalPath: args.originalPath,
+      pdfPage: args.pdfPage,
+      pdfTotalPages: args.pdfTotalPages,
       width: args.width,
       height: args.height,
       annotations: args.annotations,
@@ -37355,11 +37668,14 @@ server.registerTool(
   "app_export_annotation",
   {
     title: "Export annotation package",
-    description: "Save annotated PNG, optional clean original & mask PNG, and structured summary",
+    description: "Save annotated PNG, clean original / PDF page PNG, optional mask PNG, and structured summary",
     inputSchema: {
       imageName: external_exports.string(),
       originalPath: external_exports.string().optional(),
       originalDataUrl: external_exports.string().optional(),
+      sourcePdfPath: external_exports.string().optional(),
+      pdfPage: external_exports.number().int().min(1).optional(),
+      pdfTotalPages: external_exports.number().int().min(1).optional(),
       annotatedDataUrl: external_exports.string(),
       maskDataUrl: external_exports.string().optional(),
       width: external_exports.number(),

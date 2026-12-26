@@ -9,6 +9,7 @@ export type ToolType =
   | 'mask';
 
 export type DrawableType = Exclude<ToolType, 'select'>;
+export type SupportedFileKind = 'image' | 'pdf';
 
 export interface Point {
   x: number;
@@ -53,6 +54,8 @@ export interface DraftState {
   imageKey: string;
   imageName: string;
   originalPath?: string;
+  pdfPage?: number;
+  pdfTotalPages?: number;
   width: number;
   height: number;
   annotations: AnnotationItem[];
@@ -60,11 +63,12 @@ export interface DraftState {
   updatedAt: string;
 }
 
-export interface WorkspaceImageEntry {
+export interface WorkspaceFileEntry {
   path: string;
   relPath: string;
   name: string;
   folder: string;
+  kind: SupportedFileKind;
   size: number;
   mtimeMs: number;
 }
@@ -73,6 +77,9 @@ export interface ExportResultPayload {
   exportId: string;
   exportDir: string;
   originalPath: string;
+  sourcePdfPath?: string;
+  pdfPage?: number;
+  pdfTotalPages?: number;
   annotatedPath: string;
   maskPath?: string;
   jsonPath: string;
@@ -80,6 +87,230 @@ export interface ExportResultPayload {
   markdownSummary: string;
   label: string;
   annotationCount: number;
+}
+
+export const SUPPORTED_IMAGE_EXTS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+]);
+
+export function detectKindFromName(nameOrPath: string): SupportedFileKind | null {
+  const clean = nameOrPath.split(/[?#]/)[0].trim().toLowerCase();
+  const dot = clean.lastIndexOf('.');
+  if (dot < 0) return null;
+  const ext = clean.slice(dot);
+  if (ext === '.pdf') return 'pdf';
+  if (SUPPORTED_IMAGE_EXTS.has(ext)) return 'image';
+  return null;
+}
+
+/**
+ * Normalize a file URI or OS path extracted from drag-and-drop / clipboard payloads.
+ * Handles file:///E:/%E5%9B%BE%E7%89%87/..., quoted paths, @relative/path, etc.
+ */
+export function normalizeDroppedPath(raw: string): string {
+  let s = raw.trim();
+  if (!s) return '';
+
+  // Strip surrounding single/double quotes or angle brackets
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'")) ||
+    (s.startsWith('<') && s.endsWith('>'))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+
+  // Strip leading @ from Antigravity / IDE mention chips (e.g. @02大厅/01.png)
+  if (s.startsWith('@') && !s.startsWith('@@')) {
+    s = s.slice(1).trim();
+  }
+
+  // Unescape backslash-escaped spaces from IDE mentions
+  if (!s.includes(':\\') && s.includes('\\ ')) {
+    s = s.replace(/\\ /g, ' ');
+  }
+
+  // Handle file:// URIs (Windows & POSIX)
+  if (/^file:\/\//i.test(s)) {
+    // Drop fragment/query if any
+    s = s.split(/[?#]/)[0];
+    // Remove scheme: file:///C:/... or file://localhost/C:/... or file://server/share
+    let rest = s.replace(/^file:\/\//i, '');
+    if (/^localhost\//i.test(rest)) {
+      rest = rest.slice('localhost'.length);
+    }
+    try {
+      rest = decodeURIComponent(rest);
+    } catch {
+      // keep partially decoded string if malformed percent-encoding
+    }
+    // Windows drive path: /E:/foo or /e:/foo -> E:/foo
+    if (/^\/[a-zA-Z]:[\\/]/.test(rest)) {
+      rest = rest.slice(1);
+    }
+    return rest;
+  }
+
+  return s;
+}
+
+/**
+ * Extract the best local path or data URL from string drag-and-drop payloads.
+ */
+export function extractPathFromDropPayloads(payloads: {
+  customPath?: string;
+  uriList?: string;
+  vscodeUriList?: string;
+  resourceUrls?: string;
+  codeEditors?: string;
+  plainText?: string;
+  html?: string;
+  extraEntries?: Record<string, string>;
+}): { kind: 'path' | 'dataUrl'; value: string } | null {
+  // 1. Direct internal workspace drawer drag
+  if (payloads.customPath?.trim()) {
+    return { kind: 'path', value: payloads.customPath.trim() };
+  }
+
+  // 2. JSON array payloads (ResourceURLs / CodeEditors)
+  for (const jsonRaw of [payloads.resourceUrls, payloads.codeEditors]) {
+    if (!jsonRaw?.trim()) continue;
+    try {
+      const parsed = JSON.parse(jsonRaw) as unknown;
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      for (const entry of list) {
+        const candidate =
+          typeof entry === 'string'
+            ? entry
+            : entry && typeof entry === 'object'
+              ? String(
+                  (entry as Record<string, unknown>).uri ??
+                    (entry as Record<string, unknown>).resource ??
+                    (entry as Record<string, unknown>).path ??
+                    '',
+                )
+              : '';
+        const norm = normalizeDroppedPath(candidate);
+        if (norm) return { kind: 'path', value: norm };
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+
+  // 3. URI lists (text/uri-list, application/vnd.code.uri-list)
+  for (const listRaw of [payloads.uriList, payloads.vscodeUriList]) {
+    if (!listRaw?.trim()) continue;
+    const lines = listRaw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'));
+    for (const line of lines) {
+      if (line.startsWith('data:image/') || line.startsWith('data:application/pdf')) {
+        return { kind: 'dataUrl', value: line };
+      }
+      const norm = normalizeDroppedPath(line);
+      if (norm) return { kind: 'path', value: norm };
+    }
+  }
+
+  // 4. Plain text (file URI, Windows/POSIX path, or @relative/path)
+  if (payloads.plainText?.trim()) {
+    const firstLine = payloads.plainText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean);
+    if (firstLine) {
+      if (firstLine.startsWith('data:image/') || firstLine.startsWith('data:application/pdf')) {
+        return { kind: 'dataUrl', value: firstLine };
+      }
+      const norm = normalizeDroppedPath(firstLine);
+      if (norm && detectKindFromName(norm)) {
+        return { kind: 'path', value: norm };
+      }
+      // Also allow absolute path or file URI even if extension check happens server-side
+      if (/^([a-zA-Z]:[\\/]|\\\\|\/)/.test(norm)) {
+        return { kind: 'path', value: norm };
+      }
+    }
+  }
+
+  // 5. HTML snippet (<img src="..."> or <a href="file:///...">)
+  if (payloads.html?.trim()) {
+    const imgMatch = /<img[^>]+src=["']([^"']+)["']/i.exec(payloads.html);
+    if (imgMatch?.[1]) {
+      const src = imgMatch[1].replace(/&amp;/g, '&');
+      if (src.startsWith('data:image/')) {
+        return { kind: 'dataUrl', value: src };
+      }
+      if (/^file:\/\//i.test(src)) {
+        const norm = normalizeDroppedPath(src);
+        if (norm) return { kind: 'path', value: norm };
+      }
+    }
+    const hrefMatch = /href=["'](file:\/\/[^"']+)["']/i.exec(payloads.html);
+    if (hrefMatch?.[1]) {
+      const norm = normalizeDroppedPath(hrefMatch[1].replace(/&amp;/g, '&'));
+      if (norm) return { kind: 'path', value: norm };
+    }
+  }
+
+  // 6. Catch-all scan across any proprietary host MIME types
+  if (payloads.extraEntries) {
+    for (const raw of Object.values(payloads.extraEntries)) {
+      if (!raw?.trim()) continue;
+      if (raw.trim().startsWith('{') || raw.trim().startsWith('[')) {
+        try {
+          const parsed = JSON.parse(raw) as unknown;
+          const found = findPathInUnknown(parsed);
+          if (found) return { kind: 'path', value: found };
+        } catch {
+          // fall through to regex scan
+        }
+      }
+      const uriMatch = /file:\/\/[^\s"'<>]+/i.exec(raw);
+      if (uriMatch?.[0]) {
+        const norm = normalizeDroppedPath(uriMatch[0]);
+        if (norm) return { kind: 'path', value: norm };
+      }
+      const winMatch = /[a-zA-Z]:[\\/][^\r\n"'<>]+?\.(?:png|jpe?g|webp|gif|bmp|pdf)/i.exec(raw);
+      if (winMatch?.[0]) {
+        return { kind: 'path', value: winMatch[0].trim() };
+      }
+    }
+  }
+
+  return null;
+}
+
+function findPathInUnknown(val: unknown, depth = 0): string | null {
+  if (depth > 5 || val == null) return null;
+  if (typeof val === 'string') {
+    const norm = normalizeDroppedPath(val);
+    if (norm && (detectKindFromName(norm) || /^file:\/\//i.test(val.trim()))) {
+      return norm;
+    }
+    return null;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      const hit = findPathInUnknown(item, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (typeof val === 'object') {
+    for (const v of Object.values(val as Record<string, unknown>)) {
+      const hit = findPathInUnknown(v, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
 }
 
 export function getAnnotationBounds(item: AnnotationItem): {

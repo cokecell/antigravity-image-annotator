@@ -4,14 +4,25 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import {
+  detectKindFromName,
+  extractPathFromDropPayloads,
+  normalizeDroppedPath,
   summarizeAnnotations,
   type AnnotationItem,
   type DraftState,
   type DrawableType,
   type ExportResultPayload,
+  type SupportedFileKind,
   type ToolType,
-  type WorkspaceImageEntry,
+  type WorkspaceFileEntry,
 } from '../shared/types.js';
+import {
+  base64ToUint8Array,
+  openPdfDocument,
+  renderPdfPageToDataUrl,
+  uint8ArrayToBase64,
+  type PdfDocumentHandle,
+} from './pdf-loader.js';
 import {
   drawAnnotations,
   hitTestAnnotation,
@@ -25,6 +36,11 @@ const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) 
 // ---------------------------------------------------------------------------
 // Application State
 // ---------------------------------------------------------------------------
+interface PdfPageMemory {
+  annotations: AnnotationItem[];
+  summaryNote: string;
+}
+
 interface AppState {
   connected: boolean;
   canServerTools: boolean;
@@ -36,11 +52,21 @@ interface AppState {
   strokeWidth: number;
   showBadges: boolean;
 
+  // Current rendered canvas image (either image file or current PDF page)
   img: HTMLImageElement | null;
   imageName: string;
   imageKey: string;
   originalPath: string;
   originalDataUrl: string;
+
+  // PDF multi-page state
+  pdfDoc: PdfDocumentHandle | null;
+  pdfSourcePath: string;
+  pdfBaseKey: string;
+  pdfPage: number;
+  pdfTotalPages: number;
+  pdfHighDpi: boolean;
+  pdfPageMemory: Map<number, PdfPageMemory>;
 
   annotations: AnnotationItem[];
   selectedId: string | null;
@@ -54,8 +80,14 @@ interface AppState {
   fitMode: boolean;
 
   workspaceDir: string;
-  workspaceImages: WorkspaceImageEntry[];
-  lastSession: { originalPath?: string; imageName?: string; imageKey?: string } | null;
+  workspaceFiles: WorkspaceFileEntry[];
+  workspaceFilterKind: 'all' | SupportedFileKind;
+  lastSession: {
+    originalPath?: string;
+    imageName?: string;
+    imageKey?: string;
+    pdfPage?: number;
+  } | null;
 
   contextAttached: boolean;
   busy: boolean;
@@ -78,6 +110,14 @@ const state: AppState = {
   originalPath: '',
   originalDataUrl: '',
 
+  pdfDoc: null,
+  pdfSourcePath: '',
+  pdfBaseKey: '',
+  pdfPage: 1,
+  pdfTotalPages: 0,
+  pdfHighDpi: false,
+  pdfPageMemory: new Map(),
+
   annotations: [],
   selectedId: null,
   undoStack: [],
@@ -90,7 +130,8 @@ const state: AppState = {
   fitMode: true,
 
   workspaceDir: '',
-  workspaceImages: [],
+  workspaceFiles: [],
+  workspaceFilterKind: 'all',
   lastSession: null,
 
   contextAttached: false,
@@ -108,6 +149,14 @@ const btnUndo = $<HTMLButtonElement>('btn-undo');
 const btnRedo = $<HTMLButtonElement>('btn-redo');
 const btnClear = $<HTMLButtonElement>('btn-clear');
 
+const pdfBar = $<HTMLElement>('pdf-bar');
+const btnPdfPrev = $<HTMLButtonElement>('btn-pdf-prev');
+const btnPdfNext = $<HTMLButtonElement>('btn-pdf-next');
+const pdfPageInput = $<HTMLInputElement>('pdf-page-input');
+const pdfTotalPagesEl = $<HTMLElement>('pdf-total-pages');
+const pdfMarkedPagesEl = $<HTMLElement>('pdf-marked-pages');
+const btnPdfHd = $<HTMLButtonElement>('btn-pdf-hd');
+
 const workspaceDrawer = $<HTMLElement>('workspace-drawer');
 const btnCloseDrawer = $<HTMLButtonElement>('btn-close-drawer');
 const workspaceDirInput = $<HTMLInputElement>('workspace-dir-input');
@@ -120,6 +169,8 @@ const btnDzPick = $<HTMLButtonElement>('btn-dz-pick');
 const btnDzWorkspace = $<HTMLButtonElement>('btn-dz-workspace');
 const btnDzResume = $<HTMLButtonElement>('btn-dz-resume');
 const dragOverlay = $<HTMLElement>('drag-overlay');
+const loadingOverlay = $<HTMLElement>('loading-overlay');
+const loadingText = $<HTMLElement>('loading-text');
 
 const canvasWrap = $<HTMLElement>('canvas-wrap');
 const canvas = $<HTMLCanvasElement>('canvas');
@@ -161,6 +212,15 @@ function showToast(msg: string, duration = 2800): void {
   }, duration);
 }
 
+function setLoading(message: string | null): void {
+  if (message) {
+    loadingText.textContent = message;
+    loadingOverlay.hidden = false;
+  } else {
+    loadingOverlay.hidden = true;
+  }
+}
+
 function uid(): string {
   return `ann_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -193,7 +253,7 @@ function formatBytes(bytes: number): string {
 // ---------------------------------------------------------------------------
 // MCP App SDK Bridge
 // ---------------------------------------------------------------------------
-const app = new App({ name: 'image-annotator', version: '0.1.0' }, {});
+const app = new App({ name: 'image-annotator', version: '0.2.0' }, {});
 
 async function callServer<T = Record<string, unknown>>(
   name: string,
@@ -209,9 +269,31 @@ async function callServer<T = Record<string, unknown>>(
   return (result.structuredContent as T) ?? null;
 }
 
+async function fetchPdfAssetFromServer(
+  kind: 'cMapUrl' | 'standardFontDataUrl',
+  filename: string,
+): Promise<Uint8Array> {
+  const res = await callServer<{ ok: boolean; base64: string }>('app_read_pdf_asset', {
+    kind,
+    filename,
+  });
+  if (!res?.ok || !res.base64) {
+    throw new Error(`Missing PDF asset: ${kind}/${filename}`);
+  }
+  return base64ToUint8Array(res.base64);
+}
+
 let draftSaveTimer: number | undefined;
 function scheduleDraftSave(): void {
-  if (!state.img || !state.imageKey || !state.canServerTools) return;
+  if (!state.img || !state.imageKey) return;
+  if (state.pdfDoc) {
+    state.pdfPageMemory.set(state.pdfPage, {
+      annotations: cloneAnnotations(state.annotations),
+      summaryNote: state.summaryNote,
+    });
+    renderPdfBar();
+  }
+  if (!state.canServerTools) return;
   window.clearTimeout(draftSaveTimer);
   draftSaveTimer = window.setTimeout(async () => {
     if (!state.img || !state.imageKey) return;
@@ -219,7 +301,9 @@ function scheduleDraftSave(): void {
       await callServer('app_save_draft', {
         imageKey: state.imageKey,
         imageName: state.imageName,
-        originalPath: state.originalPath || undefined,
+        originalPath: (state.pdfDoc ? state.pdfSourcePath : state.originalPath) || undefined,
+        pdfPage: state.pdfDoc ? state.pdfPage : undefined,
+        pdfTotalPages: state.pdfDoc ? state.pdfTotalPages : undefined,
         width: state.img.naturalWidth,
         height: state.img.naturalHeight,
         annotations: state.annotations,
@@ -252,7 +336,12 @@ app.ontoolresult = async (result) => {
         initialImagePath?: string;
         workspaceDir?: string;
         prompt?: string;
-        lastSession?: { originalPath?: string; imageName?: string; imageKey?: string } | null;
+        lastSession?: {
+          originalPath?: string;
+          imageName?: string;
+          imageKey?: string;
+          pdfPage?: number;
+        } | null;
       }
     | undefined;
   if (!sc) return;
@@ -268,10 +357,11 @@ app.ontoolresult = async (result) => {
   if (sc.lastSession?.originalPath) {
     state.lastSession = sc.lastSession;
     btnDzResume.hidden = false;
-    btnDzResume.textContent = `⏱️ 恢复上次标注 (${sc.lastSession.imageName || '草稿'})`;
+    const pageHint = sc.lastSession.pdfPage ? ` P${sc.lastSession.pdfPage}` : '';
+    btnDzResume.textContent = `⏱️ 恢复上次标注 (${sc.lastSession.imageName || '草稿'}${pageHint})`;
   }
   if (sc.initialImagePath) {
-    await loadLocalImageFromServer(sc.initialImagePath);
+    await loadLocalFileFromServer(sc.initialImagePath);
   }
 };
 
@@ -287,7 +377,6 @@ function syncCapabilityButtons(): void {
     btnToggleWorkspace.hidden = !state.canServerTools;
     btnDzWorkspace.hidden = !state.canServerTools;
   } else {
-    // Standalone browser testing fallback
     btnAttach.hidden = true;
     btnSend.hidden = true;
     btnToggleWorkspace.hidden = true;
@@ -301,7 +390,6 @@ function syncCapabilityButtons(): void {
 
 async function initMcpBridge(): Promise<void> {
   if (window.parent === window) {
-    // Standalone browser preview mode
     syncCapabilityButtons();
     return;
   }
@@ -319,10 +407,14 @@ async function initMcpBridge(): Promise<void> {
     state.canUpdateContext = Boolean(caps?.updateModelContext);
     syncCapabilityButtons();
 
-    // Fetch last session & default workspace when opened via "+" or sidebar
     if (state.canServerTools && !state.workspaceDir) {
       const session = await callServer<{
-        lastSession?: { originalPath?: string; imageName?: string; imageKey?: string } | null;
+        lastSession?: {
+          originalPath?: string;
+          imageName?: string;
+          imageKey?: string;
+          pdfPage?: number;
+        } | null;
         defaultWorkspaceDir?: string;
       }>('app_get_last_session', {});
       if (session?.defaultWorkspaceDir && !state.workspaceDir) {
@@ -332,7 +424,8 @@ async function initMcpBridge(): Promise<void> {
       if (session?.lastSession?.originalPath && !state.lastSession) {
         state.lastSession = session.lastSession;
         btnDzResume.hidden = false;
-        btnDzResume.textContent = `⏱️ 恢复上次标注 (${session.lastSession.imageName || '草稿'})`;
+        const pageHint = session.lastSession.pdfPage ? ` P${session.lastSession.pdfPage}` : '';
+        btnDzResume.textContent = `⏱️ 恢复上次标注 (${session.lastSession.imageName || '草稿'}${pageHint})`;
       }
     }
   } catch (err) {
@@ -342,15 +435,38 @@ async function initMcpBridge(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Image Loading
+// Image & Multi-Page PDF Loading
 // ---------------------------------------------------------------------------
-async function applyLoadedImage(params: {
+async function releaseActivePdf(): Promise<void> {
+  if (state.pdfDoc) {
+    try {
+      await state.pdfDoc.destroy();
+    } catch {
+      // ignore
+    }
+    state.pdfDoc = null;
+  }
+  state.pdfSourcePath = '';
+  state.pdfBaseKey = '';
+  state.pdfPage = 1;
+  state.pdfTotalPages = 0;
+  state.pdfPageMemory.clear();
+  renderPdfBar();
+}
+
+async function applyCanvasBitmap(params: {
   dataUrl: string;
   name: string;
   originalPath?: string;
-  imageKey?: string;
+  imageKey: string;
   draft?: DraftState | null;
+  keepPdfState?: boolean;
+  preserveSummary?: boolean;
 }): Promise<void> {
+  if (!params.keepPdfState) {
+    await releaseActivePdf();
+  }
+
   const img = new Image();
   await new Promise<void>((resolve, reject) => {
     img.onload = () => resolve();
@@ -362,14 +478,15 @@ async function applyLoadedImage(params: {
   state.imageName = params.name || 'image.png';
   state.originalPath = params.originalPath || '';
   state.originalDataUrl = params.dataUrl;
-  state.imageKey = params.imageKey || `local_${Date.now()}`;
+  state.imageKey = params.imageKey;
   state.annotations = params.draft?.annotations ? cloneAnnotations(params.draft.annotations) : [];
   renumberAnnotations();
   state.selectedId = null;
   state.undoStack = [];
   state.redoStack = [];
-  if (params.draft?.summaryNote && !state.summaryNote) {
-    state.summaryNote = params.draft.summaryNote;
+
+  if (!params.preserveSummary) {
+    state.summaryNote = params.draft?.summaryNote || '';
     summaryInput.value = state.summaryNote;
   }
 
@@ -377,50 +494,337 @@ async function applyLoadedImage(params: {
   canvasWrap.hidden = false;
   notePopover.hidden = true;
 
-  imageMeta.textContent = `${state.imageName} (${img.naturalWidth}×${img.naturalHeight})`;
-  imageMeta.title = state.originalPath || state.imageName;
+  const pageLabel = state.pdfDoc ? ` · P${state.pdfPage}/${state.pdfTotalPages}` : '';
+  imageMeta.textContent = `${state.imageName}${pageLabel} (${img.naturalWidth}×${img.naturalHeight})`;
+  imageMeta.title = (state.pdfDoc ? state.pdfSourcePath : state.originalPath) || state.imageName;
 
   state.fitMode = true;
   resizeCanvasToWrap();
   fitImageToViewport();
   syncUi();
+  renderPdfBar();
   renderCanvas();
+}
 
-  if (params.draft && params.draft.annotations.length > 0) {
-    showToast(`已恢复上次的 ${params.draft.annotations.length} 处标注`);
+function renderPdfBar(): void {
+  if (!state.pdfDoc) {
+    pdfBar.hidden = true;
+    return;
+  }
+  pdfBar.hidden = false;
+  pdfPageInput.value = String(state.pdfPage);
+  pdfPageInput.max = String(state.pdfTotalPages);
+  pdfTotalPagesEl.textContent = String(state.pdfTotalPages);
+  btnPdfPrev.disabled = state.pdfPage <= 1 || state.busy;
+  btnPdfNext.disabled = state.pdfPage >= state.pdfTotalPages || state.busy;
+  btnPdfHd.classList.toggle('active', state.pdfHighDpi);
+
+  pdfMarkedPagesEl.innerHTML = '';
+  const markedPages = Array.from(state.pdfPageMemory.entries())
+    .filter(([, mem]) => mem.annotations.length > 0)
+    .sort((a, b) => a[0] - b[0]);
+
+  for (const [pageNum, mem] of markedPages) {
+    const pill = document.createElement('button');
+    pill.className = 'pdf-marked-pill';
+    if (pageNum === state.pdfPage) pill.classList.add('current');
+    pill.textContent = `P${pageNum}(${mem.annotations.length})`;
+    pill.title = `跳转到第 ${pageNum} 页（已标 ${mem.annotations.length} 处）`;
+    pill.addEventListener('click', () => void goToPdfPage(pageNum));
+    pdfMarkedPagesEl.appendChild(pill);
   }
 }
 
-async function loadLocalImageFromServer(imagePath: string): Promise<void> {
+async function renderCurrentPdfPage(pageNum: number, initialDraft?: DraftState | null): Promise<void> {
+  if (!state.pdfDoc) return;
+  const target = Math.max(1, Math.min(state.pdfTotalPages, Math.floor(pageNum)));
+  state.busy = true;
+  syncCapabilityButtons();
+  setLoading(`正在渲染 PDF 第 ${target} / ${state.pdfTotalPages} 页...`);
+
   try {
-    showToast('正在载入图片...', 1500);
+    const rendered = await renderPdfPageToDataUrl(state.pdfDoc, target, state.pdfHighDpi);
+    state.pdfPage = target;
+
+    const pageKey = `${state.pdfBaseKey}_p${target}`;
+    let draftToUse: DraftState | null = initialDraft ?? null;
+
+    const inMem = state.pdfPageMemory.get(target);
+    if (inMem) {
+      draftToUse = {
+        version: 1,
+        imageKey: pageKey,
+        imageName: state.imageName,
+        originalPath: state.pdfSourcePath || undefined,
+        pdfPage: target,
+        pdfTotalPages: state.pdfTotalPages,
+        width: rendered.width,
+        height: rendered.height,
+        annotations: inMem.annotations,
+        summaryNote: inMem.summaryNote,
+        updatedAt: '',
+      };
+    } else if (!draftToUse && state.canServerTools) {
+      try {
+        const res = await callServer<{ ok: boolean; imageKey: string; draft: DraftState | null }>(
+          'app_load_draft',
+          state.pdfSourcePath
+            ? { sourcePath: state.pdfSourcePath, pdfPage: target }
+            : { imageKey: pageKey },
+        );
+        if (res?.draft) {
+          draftToUse = res.draft;
+        }
+      } catch {
+        // ignore missing draft
+      }
+    }
+
+    await applyCanvasBitmap({
+      dataUrl: rendered.dataUrl,
+      name: state.imageName,
+      originalPath: state.pdfSourcePath,
+      imageKey: pageKey,
+      draft: draftToUse,
+      keepPdfState: true,
+    });
+
+    if (draftToUse && draftToUse.annotations.length > 0) {
+      state.pdfPageMemory.set(target, {
+        annotations: cloneAnnotations(draftToUse.annotations),
+        summaryNote: draftToUse.summaryNote || '',
+      });
+      renderPdfBar();
+    }
+  } finally {
+    state.busy = false;
+    setLoading(null);
+    syncCapabilityButtons();
+    renderPdfBar();
+  }
+}
+
+async function goToPdfPage(pageNum: number): Promise<void> {
+  if (!state.pdfDoc || state.busy) return;
+  const target = Math.max(1, Math.min(state.pdfTotalPages, Math.floor(pageNum)));
+  if (target === state.pdfPage) {
+    pdfPageInput.value = String(state.pdfPage);
+    return;
+  }
+
+  state.pdfPageMemory.set(state.pdfPage, {
+    annotations: cloneAnnotations(state.annotations),
+    summaryNote: state.summaryNote,
+  });
+  scheduleDraftSave();
+
+  await renderCurrentPdfPage(target);
+}
+
+async function loadPdfFromBytes(params: {
+  bytes: Uint8Array;
+  name: string;
+  sourcePath: string;
+  baseKey: string;
+  initialPage?: number;
+  initialDraft?: DraftState | null;
+}): Promise<void> {
+  await releaseActivePdf();
+  setLoading(`正在解析 PDF: ${params.name}...`);
+  state.busy = true;
+  syncCapabilityButtons();
+
+  try {
+    const pdfDoc = await openPdfDocument(
+      params.bytes,
+      state.canServerTools ? fetchPdfAssetFromServer : null,
+    );
+    state.pdfDoc = pdfDoc;
+    state.pdfSourcePath = params.sourcePath;
+    state.pdfBaseKey = params.baseKey;
+    state.pdfTotalPages = pdfDoc.numPages;
+    state.imageName = params.name;
+    state.pdfPageMemory.clear();
+
+    const startPage = Math.max(1, Math.min(pdfDoc.numPages, params.initialPage || 1));
+    state.busy = false;
+    await renderCurrentPdfPage(startPage, startPage === 1 ? params.initialDraft : null);
+    renderWorkspaceList();
+    showToast(`已打开 PDF：${params.name}（共 ${pdfDoc.numPages} 页）`);
+  } catch (err) {
+    state.busy = false;
+    setLoading(null);
+    syncCapabilityButtons();
+    throw err;
+  }
+}
+
+async function readChunkedBytesFromServer(
+  filePath: string,
+  totalChunks: number,
+  chunkSize: number,
+  fileName: string,
+): Promise<Uint8Array> {
+  const parts: Uint8Array[] = new Array(totalChunks);
+  let totalLen = 0;
+  const batchSize = 4;
+
+  for (let start = 0; start < totalChunks; start += batchSize) {
+    const end = Math.min(totalChunks, start + batchSize);
+    setLoading(`正在读取 ${fileName} (${end}/${totalChunks})...`);
+    const batchPromises: Promise<void>[] = [];
+    for (let idx = start; idx < end; idx++) {
+      batchPromises.push(
+        callServer<{ ok: boolean; chunkIndex: number; base64: string }>('app_read_file_chunk', {
+          filePath,
+          chunkIndex: idx,
+          chunkSize,
+        }).then((res) => {
+          if (!res?.ok || !res.base64) {
+            throw new Error(`读取分片 #${idx} 失败`);
+          }
+          const arr = base64ToUint8Array(res.base64);
+          parts[idx] = arr;
+          totalLen += arr.length;
+        }),
+      );
+    }
+    await Promise.all(batchPromises);
+  }
+
+  const merged = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const part of parts) {
+    merged.set(part, offset);
+    offset += part.length;
+  }
+  return merged;
+}
+
+async function loadLocalFileFromServer(rawPath: string, initialPdfPage?: number): Promise<void> {
+  if (!state.canServerTools) {
+    showToast('当前环境未连接本地文件服务，请直接拖入文件或点击「选文件」', 3500);
+    return;
+  }
+  try {
+    setLoading('正在读取本地文件...');
     const res = await callServer<{
       ok: boolean;
+      kind: SupportedFileKind;
       path: string;
       name: string;
-      dataUrl: string;
+      mime: string;
+      size: number;
       imageKey: string;
+      chunked: boolean;
+      dataUrl?: string;
+      base64?: string;
+      chunkSize?: number;
+      totalChunks?: number;
       draft: DraftState | null;
-    }>('app_load_image', { imagePath });
-    if (!res?.ok) return;
-    await applyLoadedImage({
-      dataUrl: res.dataUrl,
+    }>('app_load_file', {
+      filePath: rawPath,
+      workspaceDir: state.workspaceDir || undefined,
+    });
+    if (!res?.ok) {
+      setLoading(null);
+      return;
+    }
+
+    if (res.kind === 'pdf') {
+      let bytes: Uint8Array;
+      if (res.chunked && res.totalChunks && res.chunkSize) {
+        bytes = await readChunkedBytesFromServer(res.path, res.totalChunks, res.chunkSize, res.name);
+      } else if (res.base64) {
+        bytes = base64ToUint8Array(res.base64);
+      } else {
+        throw new Error('PDF 内容为空');
+      }
+      await loadPdfFromBytes({
+        bytes,
+        name: res.name,
+        sourcePath: res.path,
+        baseKey: res.imageKey,
+        initialPage: initialPdfPage,
+        initialDraft: res.draft,
+      });
+      return;
+    }
+
+    let dataUrl = res.dataUrl || '';
+    if (res.chunked && res.totalChunks && res.chunkSize) {
+      const bytes = await readChunkedBytesFromServer(res.path, res.totalChunks, res.chunkSize, res.name);
+      dataUrl = `data:${res.mime};base64,${uint8ArrayToBase64(bytes)}`;
+    }
+    setLoading(null);
+    await applyCanvasBitmap({
+      dataUrl,
       name: res.name,
       originalPath: res.path,
       imageKey: res.imageKey,
       draft: res.draft,
     });
     renderWorkspaceList();
+    if (res.draft && res.draft.annotations.length > 0) {
+      showToast(`已恢复上次的 ${res.draft.annotations.length} 处标注`);
+    }
   } catch (err) {
-    showToast(`载入失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    setLoading(null);
+    showToast(`载入失败：${err instanceof Error ? err.message : String(err)}`, 4200);
   }
 }
 
-async function loadImageFromFile(file: File): Promise<void> {
-  if (!file.type.startsWith('image/')) {
-    showToast('请拖入或选择图片文件 (PNG / JPG / WebP / GIF)');
+async function loadBrowserFile(file: File): Promise<void> {
+  const isPdf =
+    file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+  const isImage = file.type.startsWith('image/') || detectKindFromName(file.name) === 'image';
+
+  if (!isPdf && !isImage) {
+    showToast('仅支持图片 (PNG/JPG/WebP/GIF/BMP) 或 PDF 文件', 3500);
     return;
   }
+
+  if (isPdf) {
+    setLoading(`正在读取 PDF: ${file.name}...`);
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let sourcePath = '';
+      let baseKey = `upload_pdf_${Date.now()}`;
+
+      if (state.canServerTools && bytes.byteLength <= 15 * 1024 * 1024) {
+        try {
+          const saved = await callServer<{
+            ok: boolean;
+            originalPath: string;
+            imageKey: string;
+          }>('app_save_upload', {
+            imageName: file.name || 'document.pdf',
+            dataUrl: uint8ArrayToBase64(bytes),
+            mimeHint: 'application/pdf',
+          });
+          if (saved?.ok) {
+            sourcePath = saved.originalPath;
+            baseKey = saved.imageKey;
+          }
+        } catch (err) {
+          console.warn('[image-annotator] save uploaded PDF warning:', err);
+        }
+      }
+
+      await loadPdfFromBytes({
+        bytes,
+        name: file.name || 'document.pdf',
+        sourcePath,
+        baseKey,
+      });
+    } catch (err) {
+      setLoading(null);
+      showToast(`打开 PDF 失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    }
+    return;
+  }
+
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
@@ -451,7 +855,7 @@ async function loadImageFromFile(file: File): Promise<void> {
     }
   }
 
-  await applyLoadedImage({
+  await applyCanvasBitmap({
     dataUrl,
     name: fileName,
     originalPath,
@@ -462,21 +866,21 @@ async function loadImageFromFile(file: File): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Workspace Drawer
+// Workspace Drawer (Images + PDFs, Click OR Drag onto Canvas!)
 // ---------------------------------------------------------------------------
-async function refreshWorkspaceImages(): Promise<void> {
+async function refreshWorkspaceFiles(): Promise<void> {
   if (!state.canServerTools) return;
   const dir = workspaceDirInput.value.trim() || state.workspaceDir;
-  workspaceList.innerHTML = '<div class="empty-hint">正在扫描目录...</div>';
+  workspaceList.innerHTML = '<div class="empty-hint">正在扫描目录中的图片与 PDF...</div>';
   try {
-    const res = await callServer<{ rootDir: string; images: WorkspaceImageEntry[] }>(
-      'app_list_workspace_images',
-      { dir: dir || undefined, maxDepth: 3 },
+    const res = await callServer<{ rootDir: string; files: WorkspaceFileEntry[] }>(
+      'app_list_workspace_files',
+      { dir: dir || undefined, maxDepth: 4 },
     );
     if (!res) return;
     state.workspaceDir = res.rootDir;
     if (res.rootDir) workspaceDirInput.value = res.rootDir;
-    state.workspaceImages = res.images || [];
+    state.workspaceFiles = res.files || [];
     renderWorkspaceList();
   } catch (err) {
     workspaceList.innerHTML = `<div class="empty-hint">读取失败: ${err instanceof Error ? err.message : String(err)}</div>`;
@@ -485,40 +889,62 @@ async function refreshWorkspaceImages(): Promise<void> {
 
 function renderWorkspaceList(): void {
   const q = workspaceFilterInput.value.trim().toLowerCase();
-  const filtered = q
-    ? state.workspaceImages.filter(
-        (item) =>
-          item.name.toLowerCase().includes(q) || item.folder.toLowerCase().includes(q),
-      )
-    : state.workspaceImages;
+  const filtered = state.workspaceFiles.filter((item) => {
+    if (state.workspaceFilterKind !== 'all' && item.kind !== state.workspaceFilterKind) {
+      return false;
+    }
+    if (!q) return true;
+    return item.name.toLowerCase().includes(q) || item.folder.toLowerCase().includes(q);
+  });
 
   workspaceList.innerHTML = '';
   if (filtered.length === 0) {
     workspaceList.innerHTML =
-      '<div class="empty-hint">未找到图片，可在上方输入文件夹路径后按回车刷新</div>';
+      '<div class="empty-hint">未找到匹配的图片或 PDF，可在上方输入目录路径后回车刷新</div>';
     return;
   }
+
+  const activePath = (state.pdfDoc ? state.pdfSourcePath : state.originalPath).toLowerCase();
 
   for (const entry of filtered) {
     const btn = document.createElement('button');
     btn.className = 'ws-item';
-    if (state.originalPath && state.originalPath.toLowerCase() === entry.path.toLowerCase()) {
+    btn.draggable = true;
+    if (activePath && activePath === entry.path.toLowerCase()) {
       btn.classList.add('active');
     }
-    btn.title = entry.path;
+    btn.title = `${entry.path}\n（单击打开，或直接拖到右侧画布）`;
+
+    const rowEl = document.createElement('div');
+    rowEl.className = 'ws-item-row';
+
+    const icoEl = document.createElement('span');
+    icoEl.className = 'ws-kind-ico';
+    icoEl.textContent = entry.kind === 'pdf' ? '📕' : '🖼️';
 
     const nameEl = document.createElement('div');
     nameEl.className = 'ws-name';
     nameEl.textContent = entry.name;
 
+    rowEl.appendChild(icoEl);
+    rowEl.appendChild(nameEl);
+
     const subEl = document.createElement('div');
     subEl.className = 'ws-folder';
     subEl.textContent = `${entry.folder ? `${entry.folder} · ` : ''}${formatBytes(entry.size)}`;
 
-    btn.appendChild(nameEl);
+    btn.appendChild(rowEl);
     btn.appendChild(subEl);
+
+    btn.addEventListener('dragstart', (e) => {
+      if (!e.dataTransfer) return;
+      e.dataTransfer.effectAllowed = 'copy';
+      e.dataTransfer.setData('application/x-annotator-path', entry.path);
+      e.dataTransfer.setData('text/plain', entry.path);
+    });
+
     btn.addEventListener('click', () => {
-      void loadLocalImageFromServer(entry.path);
+      void loadLocalFileFromServer(entry.path);
       if (window.innerWidth < 680) {
         workspaceDrawer.hidden = true;
       }
@@ -601,11 +1027,10 @@ function renderCanvas(): void {
   ctx.translate(state.panX, state.panY);
   ctx.scale(state.zoom, state.zoom);
 
-  // Subtle drop shadow around image boundary
   ctx.save();
   ctx.shadowColor = 'rgba(0, 0, 0, 0.28)';
   ctx.shadowBlur = 18 / state.zoom;
-  ctx.fillStyle = '#000000';
+  ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, state.img.naturalWidth, state.img.naturalHeight);
   ctx.restore();
 
@@ -647,7 +1072,6 @@ canvas.addEventListener('pointerdown', (e) => {
   if (!state.img) return;
   canvas.setPointerCapture(e.pointerId);
 
-  // Middle mouse or Space+left mouse -> Pan
   if (e.button === 1 || (isSpaceDown && e.button === 0)) {
     isPanning = true;
     panStartClientX = e.clientX;
@@ -687,7 +1111,6 @@ canvas.addEventListener('pointerdown', (e) => {
     return;
   }
 
-  // Pin & Text are single-click placement tools
   if (state.tool === 'pin' || state.tool === 'text') {
     pushUndoSnapshot();
     const item: AnnotationItem = {
@@ -711,7 +1134,6 @@ canvas.addEventListener('pointerdown', (e) => {
     return;
   }
 
-  // Stroke / shape tools (pen, rect, ellipse, arrow, mask)
   isDrawing = true;
   const nextNum = state.annotations.length + 1;
   const toolType = state.tool as DrawableType;
@@ -812,7 +1234,6 @@ function finishPointer(e: PointerEvent): void {
     const completed = draftItem;
     draftItem = null;
 
-    // Ignore accidental tiny zero-size box/arrow clicks
     const isTinyShape =
       (completed.type === 'rect' ||
         completed.type === 'ellipse' ||
@@ -923,7 +1344,9 @@ const TYPE_SHORT_NAME: Record<DrawableType, string> = {
 function renderAnnotationStrip(): void {
   const count = state.annotations.length;
   annStrip.hidden = !state.img || count === 0;
-  annCountLabel.textContent = `已标注 ${count} 处`;
+  annCountLabel.textContent = state.pdfDoc
+    ? `第 ${state.pdfPage} 页已标注 ${count} 处`
+    : `已标注 ${count} 处`;
   annList.innerHTML = '';
 
   for (const item of state.annotations) {
@@ -992,7 +1415,7 @@ async function performExport(): Promise<{
   maskDataUrl?: string;
   serverResult: ExportResultPayload | null;
 }> {
-  if (!state.img) throw new Error('请先载入图片');
+  if (!state.img) throw new Error('请先载入图片或 PDF');
 
   const annotatedDataUrl = renderExportPng(state.img, state.annotations, state.showBadges);
   const maskDataUrl = renderMaskPng(
@@ -1006,12 +1429,16 @@ async function performExport(): Promise<{
     state.img.naturalHeight,
   );
 
+  const isPdf = Boolean(state.pdfDoc);
   let serverResult: ExportResultPayload | null = null;
   if (state.canServerTools) {
     serverResult = await callServer<ExportResultPayload>('app_export_annotation', {
       imageName: state.imageName,
-      originalPath: state.originalPath || undefined,
-      originalDataUrl: state.originalPath ? undefined : state.originalDataUrl,
+      originalPath: isPdf ? undefined : state.originalPath || undefined,
+      originalDataUrl: isPdf || !state.originalPath ? state.originalDataUrl : undefined,
+      sourcePdfPath: isPdf ? state.pdfSourcePath || undefined : undefined,
+      pdfPage: isPdf ? state.pdfPage : undefined,
+      pdfTotalPages: isPdf ? state.pdfTotalPages : undefined,
       annotatedDataUrl,
       maskDataUrl,
       width: state.img.naturalWidth,
@@ -1115,7 +1542,8 @@ btnDownload.addEventListener('click', async () => {
     const a = document.createElement('a');
     a.href = annotatedDataUrl;
     const base = state.imageName.replace(/\.[^.]+$/, '') || 'image';
-    a.download = `${base}_annotated.png`;
+    const pageSuffix = state.pdfDoc ? `_p${state.pdfPage}` : '';
+    a.download = `${base}${pageSuffix}_annotated.png`;
     a.click();
 
     if (serverResult?.annotatedPath) {
@@ -1137,22 +1565,46 @@ btnDownload.addEventListener('click', async () => {
 });
 
 // ---------------------------------------------------------------------------
-// Toolbar, Inputs, Drag/Drop, Paste & Keyboard Shortcuts
+// Toolbar, PDF Bar, Workspace Drawer, Universal Drag & Drop, Smart Paste
 // ---------------------------------------------------------------------------
 btnPickFile.addEventListener('click', () => fileInput.click());
 btnDzPick.addEventListener('click', () => fileInput.click());
 
 fileInput.addEventListener('change', () => {
   const file = fileInput.files?.[0];
-  if (file) void loadImageFromFile(file);
+  if (file) void loadBrowserFile(file);
   fileInput.value = '';
+});
+
+btnPdfPrev.addEventListener('click', () => void goToPdfPage(state.pdfPage - 1));
+btnPdfNext.addEventListener('click', () => void goToPdfPage(state.pdfPage + 1));
+pdfPageInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    const val = parseInt(pdfPageInput.value, 10);
+    if (!Number.isNaN(val)) void goToPdfPage(val);
+    pdfPageInput.blur();
+  }
+});
+pdfPageInput.addEventListener('change', () => {
+  const val = parseInt(pdfPageInput.value, 10);
+  if (!Number.isNaN(val)) void goToPdfPage(val);
+});
+btnPdfHd.addEventListener('click', async () => {
+  if (!state.pdfDoc || state.busy) return;
+  state.pdfHighDpi = !state.pdfHighDpi;
+  state.pdfPageMemory.set(state.pdfPage, {
+    annotations: cloneAnnotations(state.annotations),
+    summaryNote: state.summaryNote,
+  });
+  await renderCurrentPdfPage(state.pdfPage);
+  showToast(state.pdfHighDpi ? '已切换到高清渲染模式' : '已切换到标准渲染模式');
 });
 
 function toggleWorkspaceDrawer(forceOpen?: boolean): void {
   const open = forceOpen ?? workspaceDrawer.hidden;
   workspaceDrawer.hidden = !open;
   if (open) {
-    void refreshWorkspaceImages();
+    void refreshWorkspaceFiles();
   }
   window.setTimeout(() => {
     if (state.fitMode) fitImageToViewport();
@@ -1163,15 +1615,24 @@ function toggleWorkspaceDrawer(forceOpen?: boolean): void {
 btnToggleWorkspace.addEventListener('click', () => toggleWorkspaceDrawer());
 btnDzWorkspace.addEventListener('click', () => toggleWorkspaceDrawer(true));
 btnCloseDrawer.addEventListener('click', () => toggleWorkspaceDrawer(false));
-btnRefreshWorkspace.addEventListener('click', () => void refreshWorkspaceImages());
+btnRefreshWorkspace.addEventListener('click', () => void refreshWorkspaceFiles());
 workspaceDirInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') void refreshWorkspaceImages();
+  if (e.key === 'Enter') void refreshWorkspaceFiles();
 });
 workspaceFilterInput.addEventListener('input', () => renderWorkspaceList());
 
+document.querySelectorAll<HTMLButtonElement>('.ws-tab').forEach((tab) => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll<HTMLButtonElement>('.ws-tab').forEach((t) => t.classList.remove('active'));
+    tab.classList.add('active');
+    state.workspaceFilterKind = (tab.dataset.kind as 'all' | SupportedFileKind) || 'all';
+    renderWorkspaceList();
+  });
+});
+
 btnDzResume.addEventListener('click', () => {
   if (state.lastSession?.originalPath) {
-    void loadLocalImageFromServer(state.lastSession.originalPath);
+    void loadLocalFileFromServer(state.lastSession.originalPath, state.lastSession.pdfPage);
   }
 });
 
@@ -1277,51 +1738,176 @@ summaryInput.addEventListener('input', () => {
   scheduleDraftSave();
 });
 
-// Global Drag & Drop anywhere on window
+// ---------------------------------------------------------------------------
+// Universal Drag & Drop (Workspace panel, Explorer, Chat images, Drawer items)
+// ---------------------------------------------------------------------------
+function safeGetData(dt: DataTransfer, mime: string): string {
+  try {
+    return dt.getData(mime) || '';
+  } catch {
+    return '';
+  }
+}
+
 let dragDepth = 0;
+
 window.addEventListener('dragenter', (e) => {
-  if (e.dataTransfer?.types.includes('Files')) {
-    e.preventDefault();
-    dragDepth++;
-    dragOverlay.hidden = false;
-  }
+  if (!e.dataTransfer) return;
+  e.preventDefault();
+  dragDepth++;
+  dragOverlay.hidden = false;
 });
+
 window.addEventListener('dragover', (e) => {
-  if (e.dataTransfer?.types.includes('Files')) {
-    e.preventDefault();
-  }
+  if (!e.dataTransfer) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
 });
+
 window.addEventListener('dragleave', () => {
   dragDepth = Math.max(0, dragDepth - 1);
   if (dragDepth === 0) dragOverlay.hidden = true;
 });
-window.addEventListener('drop', (e) => {
+
+window.addEventListener('dragend', () => {
   dragDepth = 0;
   dragOverlay.hidden = true;
-  const file = e.dataTransfer?.files?.[0];
-  if (file) {
-    e.preventDefault();
-    void loadImageFromFile(file);
-  }
 });
 
-// Global Ctrl+V Paste image
-window.addEventListener('paste', (e) => {
-  const items = e.clipboardData?.items;
-  if (!items) return;
-  for (const item of items) {
-    if (item.type.startsWith('image/')) {
-      const file = item.getAsFile();
-      if (file) {
-        e.preventDefault();
-        void loadImageFromFile(file);
-        return;
+window.addEventListener('blur', () => {
+  dragDepth = 0;
+  dragOverlay.hidden = true;
+});
+
+window.addEventListener('drop', async (e) => {
+  dragDepth = 0;
+  dragOverlay.hidden = true;
+  if (!e.dataTransfer) return;
+  e.preventDefault();
+
+  // 1. Internal workspace drawer drag (fastest)
+  const internalPath = safeGetData(e.dataTransfer, 'application/x-annotator-path');
+  if (internalPath) {
+    await loadLocalFileFromServer(internalPath);
+    return;
+  }
+
+  // 2. Native OS / Explorer file drop (files list or DataTransferItem fallback)
+  let droppedFile: File | null = e.dataTransfer.files?.[0] || null;
+  if (!droppedFile && e.dataTransfer.items) {
+    for (const item of Array.from(e.dataTransfer.items)) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) {
+          droppedFile = f;
+          break;
+        }
       }
+    }
+  }
+  if (droppedFile) {
+    await loadBrowserFile(droppedFile);
+    return;
+  }
+
+  // 3. Antigravity workspace / IDE / Chat URI or proprietary MIME drop
+  const extraEntries: Record<string, string> = {};
+  for (const type of Array.from(e.dataTransfer.types || [])) {
+    if (
+      type !== 'Files' &&
+      type !== 'text/uri-list' &&
+      type !== 'application/vnd.code.uri-list' &&
+      type !== 'ResourceURLs' &&
+      type !== 'resourceurls' &&
+      type !== 'CodeEditors' &&
+      type !== 'text/plain' &&
+      type !== 'text/html'
+    ) {
+      const val = safeGetData(e.dataTransfer, type);
+      if (val) extraEntries[type] = val;
+    }
+  }
+
+  const extracted = extractPathFromDropPayloads({
+    uriList: safeGetData(e.dataTransfer, 'text/uri-list'),
+    vscodeUriList: safeGetData(e.dataTransfer, 'application/vnd.code.uri-list'),
+    resourceUrls:
+      safeGetData(e.dataTransfer, 'ResourceURLs') ||
+      safeGetData(e.dataTransfer, 'resourceurls'),
+    codeEditors: safeGetData(e.dataTransfer, 'CodeEditors'),
+    plainText: safeGetData(e.dataTransfer, 'text/plain'),
+    html: safeGetData(e.dataTransfer, 'text/html'),
+    extraEntries,
+  });
+
+  if (extracted) {
+    if (extracted.kind === 'dataUrl') {
+      if (extracted.value.startsWith('data:application/pdf')) {
+        const b64 = extracted.value.replace(/^data:[^;]+;base64,/, '');
+        await loadPdfFromBytes({
+          bytes: base64ToUint8Array(b64),
+          name: `dropped_${Date.now()}.pdf`,
+          sourcePath: '',
+          baseKey: `drop_pdf_${Date.now()}`,
+        });
+      } else {
+        await applyCanvasBitmap({
+          dataUrl: extracted.value,
+          name: `dropped_${Date.now()}.png`,
+          imageKey: `drop_img_${Date.now()}`,
+        });
+      }
+      return;
+    }
+    await loadLocalFileFromServer(extracted.value);
+    return;
+  }
+
+  // 4. Fallback diagnostic toast
+  const types = Array.from(e.dataTransfer.types || []);
+  showToast(
+    `未识别到拖入文件路径（收到类型: ${types.join(', ') || '无'}）。可从左上角「工作区」直接拖入或点击打开`,
+    4500,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Smart Ctrl+V Paste (Clipboard Image, PDF File, OR Copied File Path / URI)
+// ---------------------------------------------------------------------------
+window.addEventListener('paste', (e) => {
+  const target = e.target as HTMLElement | null;
+  const typing =
+    target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+  const items = e.clipboardData?.items;
+  if (items) {
+    for (const item of items) {
+      if (item.type.startsWith('image/') || item.type === 'application/pdf') {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          void loadBrowserFile(file);
+          return;
+        }
+      }
+    }
+  }
+
+  if (typing) return;
+  const pastedText = e.clipboardData?.getData('text/plain')?.trim();
+  if (pastedText) {
+    const firstLine = pastedText.split(/\r?\n/)[0].trim();
+    const norm = normalizeDroppedPath(firstLine);
+    if (norm && detectKindFromName(norm)) {
+      e.preventDefault();
+      void loadLocalFileFromServer(norm);
     }
   }
 });
 
-// Keyboard shortcuts
+// ---------------------------------------------------------------------------
+// Keyboard Shortcuts
+// ---------------------------------------------------------------------------
 window.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement | null;
   const typing =
@@ -1354,6 +1940,19 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     deleteAnnotationById(state.selectedId);
     return;
+  }
+
+  if (state.pdfDoc) {
+    if (e.key === 'PageUp' || e.key === '[') {
+      e.preventDefault();
+      void goToPdfPage(state.pdfPage - 1);
+      return;
+    }
+    if (e.key === 'PageDown' || e.key === ']') {
+      e.preventDefault();
+      void goToPdfPage(state.pdfPage + 1);
+      return;
+    }
   }
 
   const key = e.key.toLowerCase();

@@ -1,6 +1,6 @@
 {
   "name": "antigravity-image-annotator",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": false,
   "type": "module",
   "description": "Interactive image markup & annotation MCP App plugin for Google Antigravity — drag, paste, circle, arrow, numbered pins, mask, and send to AI.",
@@ -15,6 +15,7 @@
     "@modelcontextprotocol/sdk": "^1.25.0",
     "@types/node": "^22.0.0",
     "esbuild": "^0.25.0",
+    "pdfjs-dist": "^6.5.438",
     "typescript": "^5.8.0",
     "zod": "^4.2.0"
   }
