@@ -826,12 +826,23 @@ async function loadBrowserFile(file: File): Promise<void> {
     return;
   }
 
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('读取图片失败'));
-    reader.readAsDataURL(file);
-  });
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const extMatch = /\.([a-z0-9]+)$/i.exec(file.name || '');
+  const ext = extMatch ? `.${extMatch[1].toLowerCase()}` : '';
+  const fallbackMimeMap: Record<string, string> = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+  };
+  const mime =
+    file.type && file.type.startsWith('image/')
+      ? file.type
+      : fallbackMimeMap[ext] || 'image/png';
+  const dataUrl = `data:${mime};base64,${uint8ArrayToBase64(bytes)}`;
 
   const fileName =
     file.name && file.name !== 'image.png'
@@ -911,11 +922,14 @@ function renderWorkspaceList(): void {
     const itemEl = document.createElement('div');
     itemEl.className = 'ws-item';
     itemEl.setAttribute('role', 'button');
+    itemEl.draggable = false;
     itemEl.tabIndex = 0;
     if (activePath && activePath === entry.path.toLowerCase()) {
       itemEl.classList.add('active');
     }
     itemEl.title = `${entry.path}\n（按住左键拖到右侧画布，或单击直接打开）`;
+
+    itemEl.addEventListener('dragstart', (ev) => ev.preventDefault());
 
     const rowEl = document.createElement('div');
     rowEl.className = 'ws-item-row';
@@ -939,10 +953,15 @@ function renderWorkspaceList(): void {
     itemEl.appendChild(subEl);
 
     // Custom pointer-event drag from workspace drawer -> right annotation stage
-    // (100% reliable in Electron/Chromium without HTML5 <button> drag quirks)
+    // (100% reliable in Electron/Chromium without HTML5 drag quirks)
     itemEl.addEventListener('pointerdown', (downEvt) => {
       if (downEvt.button !== 0) return;
       downEvt.preventDefault();
+      try {
+        itemEl.setPointerCapture(downEvt.pointerId);
+      } catch {
+        // ignore if unsupported
+      }
 
       const startX = downEvt.clientX;
       const startY = downEvt.clientY;
@@ -972,6 +991,13 @@ function renderWorkspaceList(): void {
       };
 
       const cleanup = () => {
+        try {
+          if (itemEl.hasPointerCapture(downEvt.pointerId)) {
+            itemEl.releasePointerCapture(downEvt.pointerId);
+          }
+        } catch {
+          // ignore
+        }
         window.removeEventListener('pointermove', onMove, true);
         window.removeEventListener('pointerup', onUp, true);
         window.removeEventListener('pointercancel', onCancel, true);
@@ -1811,6 +1837,7 @@ function safeGetData(dt: DataTransfer, mime: string): string {
 }
 
 let dragDepth = 0;
+let dragHideTimer: number | undefined;
 
 document.addEventListener(
   'dragenter',
@@ -1819,6 +1846,7 @@ document.addEventListener(
     e.preventDefault();
     dragDepth++;
     dragOverlay.hidden = false;
+    window.clearTimeout(dragHideTimer);
   },
   true,
 );
@@ -1829,6 +1857,12 @@ document.addEventListener(
     if (!e.dataTransfer) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
+    dragOverlay.hidden = false;
+    window.clearTimeout(dragHideTimer);
+    dragHideTimer = window.setTimeout(() => {
+      dragDepth = 0;
+      dragOverlay.hidden = true;
+    }, 350);
   },
   true,
 );
@@ -1856,94 +1890,128 @@ document.addEventListener(
   'drop',
   async (e) => {
     dragDepth = 0;
+    window.clearTimeout(dragHideTimer);
     dragOverlay.hidden = true;
     if (!e.dataTransfer) return;
     e.preventDefault();
 
-  // 1. Internal workspace drawer drag (fastest)
-  const internalPath = safeGetData(e.dataTransfer, 'application/x-annotator-path');
-  if (internalPath) {
-    await loadLocalFileFromServer(internalPath);
-    return;
-  }
+    try {
+      // 1. Internal path payload
+      const internalPath = safeGetData(e.dataTransfer, 'application/x-annotator-path');
+      if (internalPath) {
+        await loadLocalFileFromServer(internalPath);
+        return;
+      }
 
-  // 2. Native OS / Explorer file drop (files list or DataTransferItem fallback)
-  let droppedFile: File | null = e.dataTransfer.files?.[0] || null;
-  if (!droppedFile && e.dataTransfer.items) {
-    for (const item of Array.from(e.dataTransfer.items)) {
-      if (item.kind === 'file') {
-        const f = item.getAsFile();
-        if (f) {
-          droppedFile = f;
-          break;
+      // 2. Native OS / Explorer file drop (files list or DataTransferItem fallback)
+      let droppedFile: File | null = e.dataTransfer.files?.[0] || null;
+      if (!droppedFile && e.dataTransfer.items) {
+        for (const item of Array.from(e.dataTransfer.items)) {
+          if (item.kind === 'file') {
+            const f = item.getAsFile();
+            if (f) {
+              droppedFile = f;
+              break;
+            }
+          }
         }
       }
-    }
-  }
-  if (droppedFile) {
-    await loadBrowserFile(droppedFile);
-    return;
-  }
-
-  // 3. Antigravity workspace / IDE / Chat URI or proprietary MIME drop
-  const extraEntries: Record<string, string> = {};
-  for (const type of Array.from(e.dataTransfer.types || [])) {
-    if (
-      type !== 'Files' &&
-      type !== 'text/uri-list' &&
-      type !== 'application/vnd.code.uri-list' &&
-      type !== 'ResourceURLs' &&
-      type !== 'resourceurls' &&
-      type !== 'CodeEditors' &&
-      type !== 'text/plain' &&
-      type !== 'text/html'
-    ) {
-      const val = safeGetData(e.dataTransfer, type);
-      if (val) extraEntries[type] = val;
-    }
-  }
-
-  const extracted = extractPathFromDropPayloads({
-    uriList: safeGetData(e.dataTransfer, 'text/uri-list'),
-    vscodeUriList: safeGetData(e.dataTransfer, 'application/vnd.code.uri-list'),
-    resourceUrls:
-      safeGetData(e.dataTransfer, 'ResourceURLs') ||
-      safeGetData(e.dataTransfer, 'resourceurls'),
-    codeEditors: safeGetData(e.dataTransfer, 'CodeEditors'),
-    plainText: safeGetData(e.dataTransfer, 'text/plain'),
-    html: safeGetData(e.dataTransfer, 'text/html'),
-    extraEntries,
-  });
-
-  if (extracted) {
-    if (extracted.kind === 'dataUrl') {
-      if (extracted.value.startsWith('data:application/pdf')) {
-        const b64 = extracted.value.replace(/^data:[^;]+;base64,/, '');
-        await loadPdfFromBytes({
-          bytes: base64ToUint8Array(b64),
-          name: `dropped_${Date.now()}.pdf`,
-          sourcePath: '',
-          baseKey: `drop_pdf_${Date.now()}`,
-        });
-      } else {
-        await applyCanvasBitmap({
-          dataUrl: extracted.value,
-          name: `dropped_${Date.now()}.png`,
-          imageKey: `drop_img_${Date.now()}`,
-        });
+      if (droppedFile) {
+        await loadBrowserFile(droppedFile);
+        return;
       }
-      return;
-    }
-    await loadLocalFileFromServer(extracted.value);
-    return;
-  }
 
-  // 4. Fallback diagnostic toast
-  const types = Array.from(e.dataTransfer.types || []);
-  showToast(
-    `未识别到拖入文件路径（收到类型: ${types.join(', ') || '无'}）。可从左上角「工作区」拖入或单击打开`,
-    4500,
-  );
+      // 3. Synchronously collect all string MIME payloads before yielding to microtasks
+      const uriList = safeGetData(e.dataTransfer, 'text/uri-list');
+      const vscodeUriList = safeGetData(e.dataTransfer, 'application/vnd.code.uri-list');
+      const resourceUrls =
+        safeGetData(e.dataTransfer, 'ResourceURLs') ||
+        safeGetData(e.dataTransfer, 'resourceurls');
+      const codeEditors = safeGetData(e.dataTransfer, 'CodeEditors');
+      const plainText = safeGetData(e.dataTransfer, 'text/plain');
+      const html = safeGetData(e.dataTransfer, 'text/html');
+
+      const extraEntries: Record<string, string> = {};
+      const types = Array.from(e.dataTransfer.types || []);
+      for (const type of types) {
+        if (
+          type !== 'Files' &&
+          type !== 'text/uri-list' &&
+          type !== 'application/vnd.code.uri-list' &&
+          type !== 'ResourceURLs' &&
+          type !== 'resourceurls' &&
+          type !== 'CodeEditors' &&
+          type !== 'text/plain' &&
+          type !== 'text/html'
+        ) {
+          const val = safeGetData(e.dataTransfer, type);
+          if (val) extraEntries[type] = val;
+        }
+      }
+
+      // Also collect async DataTransferItem strings (some Chromium builds expose data only here)
+      if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
+        const stringItems = Array.from(e.dataTransfer.items).filter((it) => it.kind === 'string');
+        await Promise.all(
+          stringItems.map(
+            (it) =>
+              new Promise<void>((resolve) => {
+                try {
+                  it.getAsString((val) => {
+                    if (val && !extraEntries[`item:${it.type}`]) {
+                      extraEntries[`item:${it.type}`] = val;
+                    }
+                    resolve();
+                  });
+                } catch {
+                  resolve();
+                }
+              }),
+          ),
+        );
+      }
+
+      const extracted = extractPathFromDropPayloads({
+        uriList,
+        vscodeUriList,
+        resourceUrls,
+        codeEditors,
+        plainText,
+        html,
+        extraEntries,
+      });
+
+      if (extracted) {
+        if (extracted.kind === 'dataUrl') {
+          if (extracted.value.startsWith('data:application/pdf')) {
+            const b64 = extracted.value.replace(/^data:[^;]+;base64,/, '');
+            await loadPdfFromBytes({
+              bytes: base64ToUint8Array(b64),
+              name: `dropped_${Date.now()}.pdf`,
+              sourcePath: '',
+              baseKey: `drop_pdf_${Date.now()}`,
+            });
+          } else {
+            await applyCanvasBitmap({
+              dataUrl: extracted.value,
+              name: `dropped_${Date.now()}.png`,
+              imageKey: `drop_img_${Date.now()}`,
+            });
+          }
+          return;
+        }
+        await loadLocalFileFromServer(extracted.value);
+        return;
+      }
+
+      showToast(
+        `未识别到拖入文件路径（收到类型: ${types.join(', ') || '无'}）。可从左上角「工作区」拖入或单击打开`,
+        4500,
+      );
+    } catch (err) {
+      setLoading(null);
+      showToast(`拖入载入失败：${err instanceof Error ? err.message : String(err)}`, 4500);
+    }
   },
   true,
 );

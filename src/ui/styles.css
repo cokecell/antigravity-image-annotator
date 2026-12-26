@@ -339,7 +339,7 @@ html, body {
   cursor: grab;
   font-family: inherit;
   user-select: none;
-  -webkit-user-drag: element;
+  -webkit-user-drag: none;
   touch-action: none;
 }
 
