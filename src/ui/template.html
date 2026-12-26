@@ -76,6 +76,7 @@
         <button id="btn-undo" class="tb-btn" title="撤销 (Ctrl+Z)" disabled>↩</button>
         <button id="btn-redo" class="tb-btn" title="重做 (Ctrl+Y)" disabled>↪</button>
         <button id="btn-clear" class="tb-btn danger" title="清空当前页标注" disabled>清空</button>
+        <button id="btn-lang" class="tb-btn" title="切换中英文界面 (Switch Language)">EN</button>
       </div>
     </header>
 
@@ -85,7 +86,10 @@
         <span class="pdf-tag">📕 PDF</span>
         <button id="btn-pdf-prev" class="tb-btn" title="上一页 ([ / PageUp)">◀</button>
         <span class="pdf-page-box">
-          第 <input id="pdf-page-input" class="pdf-page-input" type="number" min="1" value="1" /> / <span id="pdf-total-pages">1</span> 页
+          <span id="pdf-page-prefix">第</span>
+          <input id="pdf-page-input" class="pdf-page-input" type="number" min="1" value="1" />
+          / <span id="pdf-total-pages">1</span>
+          <span id="pdf-page-suffix">页</span>
         </span>
         <button id="btn-pdf-next" class="tb-btn" title="下一页 (] / PageDown)">▶</button>
       </div>

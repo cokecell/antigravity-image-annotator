@@ -16,6 +16,7 @@ import {
   type ToolType,
   type WorkspaceFileEntry,
 } from '../shared/types.js';
+import { detectLang, STRINGS, type UiLang, type UiStrings } from './i18n.js';
 import {
   base64ToUint8Array,
   openPdfDocument,
@@ -46,6 +47,8 @@ interface AppState {
   canServerTools: boolean;
   canMessage: boolean;
   canUpdateContext: boolean;
+  lang: UiLang;
+  langPinnedByUser: boolean;
 
   tool: ToolType;
   color: string;
@@ -98,6 +101,8 @@ const state: AppState = {
   canServerTools: false,
   canMessage: false,
   canUpdateContext: false,
+  lang: detectLang(),
+  langPinnedByUser: false,
 
   tool: 'pen',
   color: '#ef4444',
@@ -148,10 +153,13 @@ const btnToggleBadges = $<HTMLButtonElement>('btn-toggle-badges');
 const btnUndo = $<HTMLButtonElement>('btn-undo');
 const btnRedo = $<HTMLButtonElement>('btn-redo');
 const btnClear = $<HTMLButtonElement>('btn-clear');
+const btnLang = $<HTMLButtonElement>('btn-lang');
 
 const pdfBar = $<HTMLElement>('pdf-bar');
 const btnPdfPrev = $<HTMLButtonElement>('btn-pdf-prev');
 const btnPdfNext = $<HTMLButtonElement>('btn-pdf-next');
+const pdfPagePrefixEl = $<HTMLElement>('pdf-page-prefix');
+const pdfPageSuffixEl = $<HTMLElement>('pdf-page-suffix');
 const pdfPageInput = $<HTMLInputElement>('pdf-page-input');
 const pdfTotalPagesEl = $<HTMLElement>('pdf-total-pages');
 const pdfMarkedPagesEl = $<HTMLElement>('pdf-marked-pages');
@@ -251,10 +259,131 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function t(): UiStrings {
+  return STRINGS[state.lang];
+}
+
+function applyUiLanguage(lang: UiLang): void {
+  state.lang = lang;
+  const s = STRINGS[lang];
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+  document.title = s.pageTitle;
+
+  const setText = (sel: string, text: string) => {
+    const el = document.querySelector(sel);
+    if (el) el.textContent = text;
+  };
+
+  btnPickFile.title = s.pickFileTitle;
+  const pickLbl = btnPickFile.querySelector('.lbl');
+  if (pickLbl) pickLbl.textContent = s.pickFile;
+  btnToggleWorkspace.title = s.workspaceTitle;
+  const wsLbl = btnToggleWorkspace.querySelector('.lbl');
+  if (wsLbl) wsLbl.textContent = s.workspace;
+
+  const toolTitles: Record<ToolType, string> = {
+    select: s.toolSelect,
+    pen: s.toolPen,
+    rect: s.toolRect,
+    ellipse: s.toolEllipse,
+    arrow: s.toolArrow,
+    pin: s.toolPin,
+    text: s.toolText,
+    mask: s.toolMask,
+  };
+  document.querySelectorAll<HTMLButtonElement>('.tool-btn').forEach((btn) => {
+    const k = btn.dataset.tool as ToolType | undefined;
+    if (k && toolTitles[k]) btn.title = toolTitles[k];
+  });
+
+  const colorTitles: Record<string, string> = {
+    '#ef4444': s.colorRed,
+    '#f59e0b': s.colorAmber,
+    '#3b82f6': s.colorBlue,
+    '#22c55e': s.colorGreen,
+  };
+  document.querySelectorAll<HTMLButtonElement>('.color-dot').forEach((dot) => {
+    const c = dot.dataset.color;
+    if (c && colorTitles[c]) dot.title = colorTitles[c];
+  });
+
+  const sizeLabels: Record<string, string> = {
+    '2': s.sizeThin,
+    '4': s.sizeMedium,
+    '8': s.sizeThick,
+  };
+  document.querySelectorAll<HTMLButtonElement>('.size-btn').forEach((btn) => {
+    const w = btn.dataset.width;
+    if (w && sizeLabels[w]) {
+      btn.textContent = sizeLabels[w];
+      btn.title = sizeLabels[w];
+    }
+  });
+
+  btnToggleBadges.textContent = s.badgesBtn;
+  btnToggleBadges.title = s.badgesTitle;
+  btnUndo.title = s.undoTitle;
+  btnRedo.title = s.redoTitle;
+  btnClear.textContent = s.clearBtn;
+  btnClear.title = s.clearTitle;
+  btnLang.textContent = lang === 'zh' ? 'EN' : '中文';
+  btnLang.title = s.langTitle;
+
+  btnPdfPrev.title = s.pdfPrevTitle;
+  btnPdfNext.title = s.pdfNextTitle;
+  pdfPagePrefixEl.textContent = s.pdfPagePrefix;
+  pdfPageSuffixEl.textContent = s.pdfPageSuffix;
+  btnPdfHd.textContent = s.pdfHdBtn;
+  btnPdfHd.title = s.pdfHdTitle;
+
+  setText('.drawer-title', s.drawerTitle);
+  btnCloseDrawer.title = s.drawerCloseTitle;
+  workspaceDirInput.placeholder = s.drawerDirPlaceholder;
+  btnRefreshWorkspace.title = s.drawerRefreshTitle;
+  workspaceFilterInput.placeholder = s.drawerFilterPlaceholder;
+  setText('.ws-tab[data-kind="all"]', s.tabAll);
+  setText('.ws-tab[data-kind="image"]', s.tabImages);
+  setText('.ws-tab[data-kind="pdf"]', s.tabPdf);
+
+  const dzTitle = document.querySelector('.dz-title');
+  if (dzTitle) dzTitle.innerHTML = s.dzTitleHtml;
+  setText('.dz-sub', s.dzSub);
+  btnDzPick.textContent = s.dzPickBtn;
+  btnDzWorkspace.textContent = s.dzWorkspaceBtn;
+  if (state.lastSession?.originalPath) {
+    const pageHint = state.lastSession.pdfPage ? ` P${state.lastSession.pdfPage}` : '';
+    btnDzResume.textContent = `${s.dzResumePrefix} (${state.lastSession.imageName || s.dzDraftFallback}${pageHint})`;
+  }
+
+  btnZoomOut.title = s.zoomOutTitle;
+  btnZoomFit.textContent = s.zoomFitBtn;
+  btnZoomFit.title = s.zoomFitTitle;
+  btnZoom100.title = s.zoom100Title;
+  btnZoomIn.title = s.zoomInTitle;
+
+  btnNoteOk.title = s.noteOkTitle;
+  btnNoteDel.title = s.noteDelTitle;
+  setText('.drag-overlay-box', s.dragOverlayText);
+  setText('.ann-tip', s.annTip);
+
+  summaryInput.placeholder = s.summaryPlaceholder;
+  btnDownload.textContent = s.btnDownload;
+  btnDownload.title = s.btnDownloadTitle;
+  btnAttach.title = s.btnAttachTitle;
+  btnClearAttach.title = s.btnClearAttachTitle;
+  btnSend.textContent = s.btnSend;
+  btnSend.title = s.btnSendTitle;
+
+  syncCapabilityButtons();
+  renderAnnotationStrip();
+  renderPdfBar();
+  if (state.workspaceFiles.length > 0) renderWorkspaceList();
+}
+
 // ---------------------------------------------------------------------------
 // MCP App SDK Bridge
 // ---------------------------------------------------------------------------
-const app = new App({ name: 'image-annotator', version: '0.2.0' }, {});
+const app = new App({ name: 'image-annotator', version: '0.3.0' }, {});
 
 async function callServer<T = Record<string, unknown>>(
   name: string,
@@ -320,6 +449,9 @@ function scheduleDraftSave(): void {
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx.locale && !state.langPinnedByUser) {
+    applyUiLanguage(detectLang(ctx.locale));
+  }
   renderCanvas();
 };
 
@@ -359,10 +491,12 @@ app.ontoolresult = async (result) => {
     state.lastSession = sc.lastSession;
     btnDzResume.hidden = false;
     const pageHint = sc.lastSession.pdfPage ? ` P${sc.lastSession.pdfPage}` : '';
-    btnDzResume.textContent = `⏱️ 恢复上次标注 (${sc.lastSession.imageName || '草稿'}${pageHint})`;
+    btnDzResume.textContent = `${t().dzResumePrefix} (${sc.lastSession.imageName || t().dzDraftFallback}${pageHint})`;
   }
   if (sc.initialImagePath) {
     await loadLocalFileFromServer(sc.initialImagePath);
+  } else if (sc.workspaceDir && window.innerWidth >= 620 && workspaceDrawer.hidden) {
+    toggleWorkspaceDrawer(true);
   }
 };
 
@@ -385,7 +519,7 @@ function syncCapabilityButtons(): void {
   }
 
   btnAttach.classList.toggle('attached', state.contextAttached);
-  btnAttach.textContent = state.contextAttached ? '✓ 已附到输入框' : '📎 附到输入框';
+  btnAttach.textContent = state.contextAttached ? t().btnAttached : t().btnAttach;
   btnClearAttach.hidden = !state.contextAttached;
 }
 
@@ -401,6 +535,9 @@ async function initMcpBridge(): Promise<void> {
     const hostCtx = app.getHostContext();
     if (hostCtx?.theme) applyDocumentTheme(hostCtx.theme);
     if (hostCtx?.styles?.variables) applyHostStyleVariables(hostCtx.styles.variables);
+    if (hostCtx?.locale && !state.langPinnedByUser) {
+      applyUiLanguage(detectLang(hostCtx.locale));
+    }
 
     const caps = app.getHostCapabilities();
     state.canServerTools = Boolean(caps?.serverTools);
@@ -426,7 +563,10 @@ async function initMcpBridge(): Promise<void> {
         state.lastSession = session.lastSession;
         btnDzResume.hidden = false;
         const pageHint = session.lastSession.pdfPage ? ` P${session.lastSession.pdfPage}` : '';
-        btnDzResume.textContent = `⏱️ 恢复上次标注 (${session.lastSession.imageName || '草稿'}${pageHint})`;
+        btnDzResume.textContent = `${t().dzResumePrefix} (${session.lastSession.imageName || t().dzDraftFallback}${pageHint})`;
+      }
+      if (state.workspaceDir && !state.img && window.innerWidth >= 620 && workspaceDrawer.hidden) {
+        toggleWorkspaceDrawer(true);
       }
     }
   } catch (err) {
@@ -505,6 +645,16 @@ async function applyCanvasBitmap(params: {
   syncUi();
   renderPdfBar();
   renderCanvas();
+
+  // Capture crisp small thumbnail for workspace sidebar cache
+  const cacheTarget = state.pdfDoc
+    ? state.pdfPage === 1
+      ? state.pdfSourcePath
+      : ''
+    : state.originalPath;
+  if (cacheTarget) {
+    captureThumbFromImage(cacheTarget, img);
+  }
 }
 
 function renderPdfBar(): void {
@@ -530,7 +680,7 @@ function renderPdfBar(): void {
     pill.className = 'pdf-marked-pill';
     if (pageNum === state.pdfPage) pill.classList.add('current');
     pill.textContent = `P${pageNum}(${mem.annotations.length})`;
-    pill.title = `跳转到第 ${pageNum} 页（已标 ${mem.annotations.length} 处）`;
+    pill.title = t().jumpMarkedTitle(pageNum, mem.annotations.length);
     pill.addEventListener('click', () => void goToPdfPage(pageNum));
     pdfMarkedPagesEl.appendChild(pill);
   }
@@ -541,7 +691,7 @@ async function renderCurrentPdfPage(pageNum: number, initialDraft?: DraftState |
   const target = Math.max(1, Math.min(state.pdfTotalPages, Math.floor(pageNum)));
   state.busy = true;
   syncCapabilityButtons();
-  setLoading(`正在渲染 PDF 第 ${target} / ${state.pdfTotalPages} 页...`);
+  setLoading(t().loadingPdfPage(target, state.pdfTotalPages));
 
   try {
     const rendered = await renderPdfPageToDataUrl(state.pdfDoc, target, state.pdfHighDpi);
@@ -631,7 +781,7 @@ async function loadPdfFromBytes(params: {
   initialDraft?: DraftState | null;
 }): Promise<void> {
   await releaseActivePdf();
-  setLoading(`正在解析 PDF: ${params.name}...`);
+  setLoading(t().loadingPdfParse(params.name));
   state.busy = true;
   syncCapabilityButtons();
 
@@ -651,7 +801,7 @@ async function loadPdfFromBytes(params: {
     state.busy = false;
     await renderCurrentPdfPage(startPage, startPage === 1 ? params.initialDraft : null);
     renderWorkspaceList();
-    showToast(`已打开 PDF：${params.name}（共 ${pdfDoc.numPages} 页）`);
+    showToast(t().toastLoadedPdf(params.name, pdfDoc.numPages));
   } catch (err) {
     state.busy = false;
     setLoading(null);
@@ -672,7 +822,7 @@ async function readChunkedBytesFromServer(
 
   for (let start = 0; start < totalChunks; start += batchSize) {
     const end = Math.min(totalChunks, start + batchSize);
-    setLoading(`正在读取 ${fileName} (${end}/${totalChunks})...`);
+    setLoading(t().loadingChunk(fileName, end, totalChunks));
     const batchPromises: Promise<void>[] = [];
     for (let idx = start; idx < end; idx++) {
       batchPromises.push(
@@ -704,11 +854,11 @@ async function readChunkedBytesFromServer(
 
 async function loadLocalFileFromServer(rawPath: string, initialPdfPage?: number): Promise<void> {
   if (!state.canServerTools) {
-    showToast('当前环境未连接本地文件服务，请直接拖入文件或点击「选文件」', 3500);
+    showToast(t().toastNoServer, 3500);
     return;
   }
   try {
-    setLoading('正在读取本地文件...');
+    setLoading(t().loadingFile);
     const res = await callServer<{
       ok: boolean;
       kind: SupportedFileKind;
@@ -767,11 +917,11 @@ async function loadLocalFileFromServer(rawPath: string, initialPdfPage?: number)
     });
     renderWorkspaceList();
     if (res.draft && res.draft.annotations.length > 0) {
-      showToast(`已恢复上次的 ${res.draft.annotations.length} 处标注`);
+      showToast(t().toastRestoredDraft(res.draft.annotations.length));
     }
   } catch (err) {
     setLoading(null);
-    showToast(`载入失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    showToast(t().toastLoadFailed(err instanceof Error ? err.message : String(err)), 4200);
   }
 }
 
@@ -781,12 +931,12 @@ async function loadBrowserFile(file: File): Promise<void> {
   const isImage = file.type.startsWith('image/') || detectKindFromName(file.name) === 'image';
 
   if (!isPdf && !isImage) {
-    showToast('仅支持图片 (PNG/JPG/WebP/GIF/BMP) 或 PDF 文件', 3500);
+    showToast(t().toastUnsupported, 3500);
     return;
   }
 
   if (isPdf) {
-    setLoading(`正在读取 PDF: ${file.name}...`);
+    setLoading(t().loadingPdfParse(file.name));
     try {
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
@@ -874,16 +1024,117 @@ async function loadBrowserFile(file: File): Promise<void> {
     imageKey,
   });
   scheduleDraftSave();
-  showToast(`已载入：${fileName}`);
+  showToast(t().toastLoaded(fileName));
 }
 
 // ---------------------------------------------------------------------------
-// Workspace Drawer (Images + PDFs, Click OR Drag onto Canvas!)
+// Workspace Drawer (Real Lazy Thumbnails + Pointer Drag + Click!)
 // ---------------------------------------------------------------------------
+const thumbCache = new Map<string, string>();
+const thumbQueue: Array<{ path: string; host: HTMLElement }> = [];
+const thumbRequested = new Set<string>();
+let thumbInFlight = 0;
+let thumbObserver: IntersectionObserver | null = null;
+const THUMB_MAX_AUTO_BYTES = 4 * 1024 * 1024; // Auto-thumb images <= 4MB; huge A1 PNGs cache on open
+
+function downscaleToThumb(img: HTMLImageElement): string {
+  const tw = 120;
+  const th = 90;
+  const c = document.createElement('canvas');
+  c.width = tw;
+  c.height = th;
+  const cctx = c.getContext('2d');
+  if (!cctx) return '';
+  const scale = Math.max(tw / Math.max(1, img.naturalWidth), th / Math.max(1, img.naturalHeight));
+  const dw = img.naturalWidth * scale;
+  const dh = img.naturalHeight * scale;
+  cctx.fillStyle = '#ffffff';
+  cctx.fillRect(0, 0, tw, th);
+  cctx.drawImage(img, (tw - dw) / 2, (th - dh) / 2, dw, dh);
+  return c.toDataURL('image/jpeg', 0.72);
+}
+
+function captureThumbFromImage(filePath: string, img: HTMLImageElement): void {
+  const key = filePath.toLowerCase();
+  if (thumbCache.has(key)) return;
+  try {
+    const thumb = downscaleToThumb(img);
+    if (!thumb) return;
+    thumbCache.set(key, thumb);
+    // Live-patch any matching visible thumb box in the workspace list
+    const el = workspaceList.querySelector<HTMLElement>(
+      `.ws-thumb[data-thumb-key="${CSS.escape(key)}"]`,
+    );
+    if (el) {
+      el.classList.remove('is-pdf');
+      el.innerHTML = '';
+      const imgEl = document.createElement('img');
+      imgEl.src = thumb;
+      imgEl.alt = '';
+      el.appendChild(imgEl);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function pumpThumbQueue(): void {
+  while (thumbInFlight < 2 && thumbQueue.length > 0) {
+    const job = thumbQueue.shift()!;
+    const key = job.path.toLowerCase();
+    if (thumbCache.has(key) || !job.host.isConnected) continue;
+    thumbInFlight++;
+    void (async () => {
+      try {
+        const res = await callServer<{ ok: boolean; chunked: boolean; dataUrl?: string }>(
+          'app_load_file',
+          { filePath: job.path, workspaceDir: state.workspaceDir || undefined },
+        );
+        if (res?.ok && !res.chunked && res.dataUrl) {
+          const im = new Image();
+          await new Promise<void>((resolve, reject) => {
+            im.onload = () => resolve();
+            im.onerror = () => reject(new Error('thumb decode failed'));
+            im.src = res.dataUrl!;
+          });
+          captureThumbFromImage(job.path, im);
+        }
+      } catch {
+        // leave icon placeholder
+      } finally {
+        thumbInFlight--;
+        pumpThumbQueue();
+      }
+    })();
+  }
+}
+
+function ensureThumbObserver(): IntersectionObserver {
+  if (!thumbObserver) {
+    thumbObserver = new IntersectionObserver(
+      (entries) => {
+        for (const ent of entries) {
+          if (!ent.isIntersecting) continue;
+          const el = ent.target as HTMLElement;
+          thumbObserver?.unobserve(el);
+          const filePath = el.dataset.thumbPath;
+          const key = el.dataset.thumbKey;
+          if (!filePath || !key || thumbCache.has(key) || thumbRequested.has(key)) continue;
+          thumbRequested.add(key);
+          thumbQueue.push({ path: filePath, host: el });
+          pumpThumbQueue();
+        }
+      },
+      { root: workspaceList, rootMargin: '120px' },
+    );
+  }
+  return thumbObserver;
+}
+
 async function refreshWorkspaceFiles(): Promise<void> {
   if (!state.canServerTools) return;
   const dir = workspaceDirInput.value.trim() || state.workspaceDir;
-  workspaceList.innerHTML = '<div class="empty-hint">正在扫描目录中的图片与 PDF...</div>';
+  workspaceList.innerHTML = `<div class="empty-hint">${t().drawerScanning}</div>`;
   try {
     const res = await callServer<{ rootDir: string; files: WorkspaceFileEntry[] }>(
       'app_list_workspace_files',
@@ -895,7 +1146,7 @@ async function refreshWorkspaceFiles(): Promise<void> {
     state.workspaceFiles = res.files || [];
     renderWorkspaceList();
   } catch (err) {
-    workspaceList.innerHTML = `<div class="empty-hint">读取失败: ${err instanceof Error ? err.message : String(err)}</div>`;
+    workspaceList.innerHTML = `<div class="empty-hint">${t().toastLoadFailed(err instanceof Error ? err.message : String(err))}</div>`;
   }
 }
 
@@ -909,14 +1160,15 @@ function renderWorkspaceList(): void {
     return item.name.toLowerCase().includes(q) || item.folder.toLowerCase().includes(q);
   });
 
+  thumbObserver?.disconnect();
   workspaceList.innerHTML = '';
   if (filtered.length === 0) {
-    workspaceList.innerHTML =
-      '<div class="empty-hint">未找到匹配的图片或 PDF，可在上方输入目录路径后回车刷新</div>';
+    workspaceList.innerHTML = `<div class="empty-hint">${t().drawerEmpty}</div>`;
     return;
   }
 
   const activePath = (state.pdfDoc ? state.pdfSourcePath : state.originalPath).toLowerCase();
+  const obs = ensureThumbObserver();
 
   for (const entry of filtered) {
     const itemEl = document.createElement('div');
@@ -924,33 +1176,49 @@ function renderWorkspaceList(): void {
     itemEl.setAttribute('role', 'button');
     itemEl.draggable = false;
     itemEl.tabIndex = 0;
-    if (activePath && activePath === entry.path.toLowerCase()) {
+    const key = entry.path.toLowerCase();
+    if (activePath && activePath === key) {
       itemEl.classList.add('active');
     }
-    itemEl.title = `${entry.path}\n（按住左键拖到右侧画布，或单击直接打开）`;
+    itemEl.title = `${entry.path}\n(${t().drawerItemTip})`;
 
     itemEl.addEventListener('dragstart', (ev) => ev.preventDefault());
 
-    const rowEl = document.createElement('div');
-    rowEl.className = 'ws-item-row';
+    const thumbEl = document.createElement('div');
+    thumbEl.className = entry.kind === 'pdf' ? 'ws-thumb is-pdf' : 'ws-thumb';
+    thumbEl.dataset.thumbKey = key;
+    const cachedThumb = thumbCache.get(key);
+    if (cachedThumb) {
+      thumbEl.classList.remove('is-pdf');
+      const imgEl = document.createElement('img');
+      imgEl.src = cachedThumb;
+      imgEl.alt = '';
+      thumbEl.appendChild(imgEl);
+    } else if (entry.kind === 'pdf') {
+      thumbEl.textContent = 'PDF';
+    } else {
+      thumbEl.textContent = '🖼️';
+      if (state.canServerTools && entry.size <= THUMB_MAX_AUTO_BYTES) {
+        thumbEl.dataset.thumbPath = entry.path;
+        obs.observe(thumbEl);
+      }
+    }
 
-    const icoEl = document.createElement('span');
-    icoEl.className = 'ws-kind-ico';
-    icoEl.textContent = entry.kind === 'pdf' ? '📕' : '🖼️';
+    const metaEl = document.createElement('div');
+    metaEl.className = 'ws-meta';
 
     const nameEl = document.createElement('div');
     nameEl.className = 'ws-name';
     nameEl.textContent = entry.name;
 
-    rowEl.appendChild(icoEl);
-    rowEl.appendChild(nameEl);
-
     const subEl = document.createElement('div');
     subEl.className = 'ws-folder';
     subEl.textContent = `${entry.folder ? `${entry.folder} · ` : ''}${formatBytes(entry.size)}`;
 
-    itemEl.appendChild(rowEl);
-    itemEl.appendChild(subEl);
+    metaEl.appendChild(nameEl);
+    metaEl.appendChild(subEl);
+    itemEl.appendChild(thumbEl);
+    itemEl.appendChild(metaEl);
 
     // Custom pointer-event drag from workspace drawer -> right annotation stage
     // (100% reliable in Electron/Chromium without HTML5 drag quirks)
@@ -1382,8 +1650,8 @@ function openNotePopoverFor(item: AnnotationItem, focusInput: boolean): void {
   noteInput.value = item.text || '';
   noteInput.placeholder =
     item.type === 'text'
-      ? '输入文字批注内容（回车确认）...'
-      : `为标注 #${item.num} 添加简短说明（可选，回车确认）...`;
+      ? t().notePlaceholderText
+      : t().notePlaceholderMark(item.num);
   notePopover.hidden = false;
   if (focusInput) {
     window.setTimeout(() => {
@@ -1418,22 +1686,12 @@ function deleteAnnotationById(id: string): void {
   scheduleDraftSave();
 }
 
-const TYPE_SHORT_NAME: Record<DrawableType, string> = {
-  pen: '圈选',
-  rect: '方框',
-  ellipse: '椭圆',
-  arrow: '箭头',
-  pin: '标记',
-  text: '文字',
-  mask: '蒙版',
-};
-
 function renderAnnotationStrip(): void {
   const count = state.annotations.length;
   annStrip.hidden = !state.img || count === 0;
   annCountLabel.textContent = state.pdfDoc
-    ? `第 ${state.pdfPage} 页已标注 ${count} 处`
-    : `已标注 ${count} 处`;
+    ? t().annCountPdf(state.pdfPage, count)
+    : t().annCountImage(count);
   annList.innerHTML = '';
 
   for (const item of state.annotations) {
@@ -1447,12 +1705,12 @@ function renderAnnotationStrip(): void {
     numEl.textContent = String(item.num);
 
     const textEl = document.createElement('span');
-    const desc = item.text.trim() || TYPE_SHORT_NAME[item.type];
+    const desc = item.text.trim() || t().typeShort[item.type];
     textEl.textContent = desc.length > 18 ? `${desc.slice(0, 17)}…` : desc;
 
     const delBtn = document.createElement('button');
     delBtn.className = 'ann-chip-del';
-    delBtn.title = '删除';
+    delBtn.title = t().delChipTitle;
     delBtn.textContent = '×';
     delBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1550,9 +1808,9 @@ btnAttach.addEventListener('click', async () => {
       state.annotations.length > 0
         ? state.annotations
             .slice(0, 3)
-            .map((a) => `#${a.num} ${a.text.trim() || TYPE_SHORT_NAME[a.type]}`)
+            .map((a) => `#${a.num} ${a.text.trim() || t().typeShort[a.type]}`)
             .join(' · ')
-        : state.summaryNote.trim() || '已附带标注图与原图路径';
+        : state.summaryNote.trim() || serverResult.label;
 
     await app.updateModelContext({
       content: [
@@ -1570,9 +1828,9 @@ btnAttach.addEventListener('click', async () => {
     });
 
     state.contextAttached = true;
-    showToast('✅ 已附到输入框！现在可以在聊天框补充说明后发送', 3500);
+    showToast(t().toastAttached, 3500);
   } catch (err) {
-    showToast(`附加失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    showToast(t().toastAttachFailed(err instanceof Error ? err.message : String(err)), 4000);
   } finally {
     state.busy = false;
     syncCapabilityButtons();
@@ -1585,9 +1843,9 @@ btnClearAttach.addEventListener('click', async () => {
     await app.updateModelContext({ content: [] });
     state.contextAttached = false;
     syncCapabilityButtons();
-    showToast('已清除附加到输入框的标注');
+    showToast(t().toastClearedAttach);
   } catch (err) {
-    showToast(`清除失败：${err instanceof Error ? err.message : String(err)}`);
+    showToast(t().toastAttachFailed(err instanceof Error ? err.message : String(err)));
   }
 });
 
@@ -1597,7 +1855,7 @@ btnSend.addEventListener('click', async () => {
   syncCapabilityButtons();
   try {
     const { serverResult } = await performExport();
-    if (!serverResult) throw new Error('服务端导出失败');
+    if (!serverResult) throw new Error('Server export failed');
 
     if (state.contextAttached && state.canUpdateContext) {
       await app.updateModelContext({ content: [] });
@@ -1609,11 +1867,11 @@ btnSend.addEventListener('click', async () => {
       content: [{ type: 'text', text: serverResult.markdownSummary }],
     });
     if (sendRes?.isError) {
-      throw new Error('宿主拒绝发送消息');
+      throw new Error('Host rejected message');
     }
-    showToast('🚀 已发送标注图与坐标清单给 AI！', 3000);
+    showToast(t().toastSent, 3000);
   } catch (err) {
-    showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    showToast(t().toastSendFailed(err instanceof Error ? err.message : String(err)), 4000);
   } finally {
     state.busy = false;
     syncCapabilityButtons();
@@ -1636,15 +1894,15 @@ btnDownload.addEventListener('click', async () => {
     if (serverResult?.annotatedPath) {
       try {
         await navigator.clipboard.writeText(serverResult.markdownSummary);
-        showToast('💾 已保存标注包并复制路径说明到剪贴板', 3500);
+        showToast(t().toastExportCopied, 3500);
       } catch {
-        showToast(`💾 已导出到：${serverResult.annotatedPath}`, 3500);
+        showToast(t().toastExportPath(serverResult.annotatedPath), 3500);
       }
     } else {
-      showToast('💾 已下载标注图 PNG');
+      showToast(t().toastDownloaded);
     }
   } catch (err) {
-    showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    showToast(t().toastExportFailed(err instanceof Error ? err.message : String(err)), 4000);
   } finally {
     state.busy = false;
     syncCapabilityButtons();
@@ -1684,7 +1942,12 @@ btnPdfHd.addEventListener('click', async () => {
     summaryNote: state.summaryNote,
   });
   await renderCurrentPdfPage(state.pdfPage);
-  showToast(state.pdfHighDpi ? '已切换到高清渲染模式' : '已切换到标准渲染模式');
+  showToast(state.pdfHighDpi ? t().pdfHdOnToast : t().pdfHdOffToast);
+});
+
+btnLang.addEventListener('click', () => {
+  state.langPinnedByUser = true;
+  applyUiLanguage(state.lang === 'zh' ? 'en' : 'zh');
 });
 
 function toggleWorkspaceDrawer(forceOpen?: boolean): void {
@@ -2004,13 +2267,10 @@ document.addEventListener(
         return;
       }
 
-      showToast(
-        `未识别到拖入文件路径（收到类型: ${types.join(', ') || '无'}）。可从左上角「工作区」拖入或单击打开`,
-        4500,
-      );
+      showToast(t().toastDropUnknown(types.join(', ')), 4500);
     } catch (err) {
       setLoading(null);
-      showToast(`拖入载入失败：${err instanceof Error ? err.message : String(err)}`, 4500);
+      showToast(t().toastDropFailed(err instanceof Error ? err.message : String(err)), 4500);
     }
   },
   true,
@@ -2143,5 +2403,6 @@ const ro = new ResizeObserver(() => {
 });
 ro.observe(canvasWrap);
 
+applyUiLanguage(state.lang);
 syncUi();
 void initMcpBridge();

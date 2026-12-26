@@ -1,24 +1,21 @@
 ---
 name: image-annotate
-description: 打开交互式图片与多页 PDF 标注画板（支持从工作区/资源管理器拖入图片或 PDF、Ctrl+V 粘贴截图或路径、浏览工作区图片与 PDF，进行自由圈选/方框/椭圆/箭头/①②③编号批注/涂抹蒙版并回传对话）。当用户想对生成图片、设计渲染图、CAD/展板 PDF 或本地截图画圈点点并反馈问题时使用。
+description: 打开交互式图片与多页 PDF 标注画板，支持圈选/方框/箭头/①②③编号批注/涂抹蒙版并回传对话。Open the interactive Image & multi-page PDF Annotator to circle, box, arrow, pin ①②③ notes, paint masks, and send feedback to AI.
 ---
 
-# 图片标注工作流 (Image Annotator)
+# Image & PDF Annotation Workflow / 图片与 PDF 标注工作流
 
-使用 `image-annotator` 插件提供的交互式 `MCP App` 画板帮助用户用圈点标注替代冗长的文字位置描述。
+Use the `image-annotator` MCP App to give visual markup feedback instead of lengthy spatial descriptions.
 
-## 何时使用
+## When to Use
 
-- 用户说“打开图片标注”“让我标一下这张图”“我想在图上画个圈指出问题”。
-- 刚刚生成设计图/效果图或用户刚提到工作区里的某张图片，需要用户精确圈出要改的地方。
+- The user invokes `/mark` or `/image-annotate`, or asks to annotate/mark up an image, render, screenshot, or PDF.
+- After generating a design preview, architectural render, or exhibition PDF that the user wants to review visually.
 
-## 操作步骤
+## Steps
 
-1. 调用 MCP 工具 `open_annotator`（服务器 `image-annotator_annotator`）：
-   - 如果已知明确的图片路径，传入 `imagePath` 直接在画板中打开该图；
-   - 如果当前在有图片的工作区，可传入 `workspaceDir` 方便用户在画板内一键切换工作区图片；
-   - 如果用户还没指定图片，直接传 `{}` 打开空白画板让用户拖拽或 `Ctrl+V` 粘贴。
-2. 告知用户已在侧边栏打开标注画板：
-   - 画完后点 **「附到输入框」** 可把标注结果挂到对话框上方，继续打字后一起发送；
-   - 或点 **「直接发送」** 立即把标注图与编号清单发进当前对话。
-3. 收到用户发回的 `[Image Annotation Package]` 后，立即用 `read_file`（`high` 清晰度）读取「标注合成图」，并结合「干净原图」与 ①②③ 坐标明细完成分析或改图。
+1. Call `open_annotator` on server `image-annotator_annotator`:
+   - Pass `filePath` if a specific local image or PDF was just generated or mentioned;
+   - Pass `workspaceDir` so the built-in thumbnail file sidebar lists the current project's images and PDFs.
+2. Tell the user concisely that the annotator is open on the right — they can click **Attach to Chat (附到输入框)** or **Send to AI (直接发送)** after marking up.
+3. When `[Image Annotation Package]` arrives, call `read_file` with `high` resolution on the annotated composite PNG, use the clean original PNG as base for edits, and respond item-by-item for ①, ②, ③.
