@@ -5,6 +5,11 @@
   "type": "module",
   "description": "Interactive image markup & annotation MCP App plugin for Google Antigravity — drag, paste, circle, arrow, numbered pins, mask, and send to AI.",
   "license": "MIT",
+  "homepage": "https://github.com/cokecell/antigravity-image-annotator#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cokecell/antigravity-image-annotator.git"
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",

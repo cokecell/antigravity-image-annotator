@@ -40,12 +40,12 @@ Pre-built bundles (`dist/server.mjs`, `dist/app.html`, and `dist/pdf-assets/`) a
 
 ### Windows (PowerShell)
 ```powershell
-git clone https://github.com/<your-username>/antigravity-image-annotator.git "$env:USERPROFILE\.gemini\config\plugins\image-annotator"
+git clone https://github.com/cokecell/antigravity-image-annotator.git "$env:USERPROFILE\.gemini\config\plugins\image-annotator"
 ```
 
 ### macOS / Linux
 ```bash
-git clone https://github.com/<your-username>/antigravity-image-annotator.git ~/.gemini/config/plugins/image-annotator
+git clone https://github.com/cokecell/antigravity-image-annotator.git ~/.gemini/config/plugins/image-annotator
 ```
 
 Then open **Antigravity**:
