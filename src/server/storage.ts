@@ -201,7 +201,73 @@ export class AnnotatorStorage {
       if (existsSync(cand)) return cand;
     }
 
+    // Fallback: recursive filename / suffix search inside workspace roots
+    // (handles bare filenames like "方案B样板.png" dropped from chat links when Chromium strips file:// URIs)
+    const searchRoots = [
+      workspaceDir && existsSync(workspaceDir) ? resolve(workspaceDir) : '',
+      this.loadRememberedWorkspaceDir(),
+    ].filter((d, i, arr) => Boolean(d) && arr.indexOf(d) === i);
+
+    const targetNorm = norm.replace(/\\/g, '/').toLowerCase();
+    const targetBase = basename(norm).toLowerCase();
+
+    for (const rootDir of searchRoots) {
+      const found = this.findFileByNameOrSuffix(rootDir, targetNorm, targetBase, 5);
+      if (found) return found;
+    }
+
     throw new Error(`找不到文件: ${norm}`);
+  }
+
+  private findFileByNameOrSuffix(
+    rootDir: string,
+    targetRelLower: string,
+    targetBaseLower: string,
+    maxDepth: number,
+  ): string | null {
+    let bestPath: string | null = null;
+    let bestMtime = -1;
+    let visited = 0;
+
+    const walk = (dir: string, depth: number) => {
+      if (depth > maxDepth || visited > 4000) return;
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (visited > 4000) break;
+        visited++;
+        const name = entry.name;
+        if (name.startsWith('.') || IGNORED_DIRS.has(name)) continue;
+        const fullPath = join(dir, name);
+        if (entry.isDirectory()) {
+          walk(fullPath, depth + 1);
+          continue;
+        }
+        const relLower = relative(rootDir, fullPath).replace(/\\/g, '/').toLowerCase();
+        if (
+          name.toLowerCase() === targetBaseLower ||
+          relLower === targetRelLower ||
+          relLower.endsWith('/' + targetRelLower)
+        ) {
+          try {
+            const mt = statSync(fullPath).mtimeMs;
+            if (mt > bestMtime) {
+              bestMtime = mt;
+              bestPath = fullPath;
+            }
+          } catch {
+            if (!bestPath) bestPath = fullPath;
+          }
+        }
+      }
+    };
+
+    walk(rootDir, 0);
+    return bestPath;
   }
 
   listWorkspaceFiles(

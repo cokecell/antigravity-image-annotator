@@ -258,6 +258,12 @@ export function extractPathFromDropPayloads(payloads: {
       const norm = normalizeDroppedPath(hrefMatch[1].replace(/&amp;/g, '&'));
       if (norm) return { kind: 'path', value: norm };
     }
+    // Extract bare filename from rendered link text (e.g., <a>foo.png</a>)
+    const stripped = payloads.html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const fileInHtml = /[^\s"'<>\\/:*?]+\.(?:png|jpe?g|webp|gif|bmp|pdf)/i.exec(stripped);
+    if (fileInHtml?.[0]) {
+      return { kind: 'path', value: fileInHtml[0] };
+    }
   }
 
   // 6. Catch-all scan across any proprietary host MIME types

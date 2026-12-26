@@ -36911,7 +36911,56 @@ var AnnotatorStorage = class {
     for (const cand of candidates) {
       if (existsSync(cand)) return cand;
     }
+    const searchRoots = [
+      workspaceDir && existsSync(workspaceDir) ? resolve(workspaceDir) : "",
+      this.loadRememberedWorkspaceDir()
+    ].filter((d, i, arr) => Boolean(d) && arr.indexOf(d) === i);
+    const targetNorm = norm.replace(/\\/g, "/").toLowerCase();
+    const targetBase = basename(norm).toLowerCase();
+    for (const rootDir of searchRoots) {
+      const found = this.findFileByNameOrSuffix(rootDir, targetNorm, targetBase, 5);
+      if (found) return found;
+    }
     throw new Error(`\u627E\u4E0D\u5230\u6587\u4EF6: ${norm}`);
+  }
+  findFileByNameOrSuffix(rootDir, targetRelLower, targetBaseLower, maxDepth) {
+    let bestPath = null;
+    let bestMtime = -1;
+    let visited = 0;
+    const walk = (dir, depth) => {
+      if (depth > maxDepth || visited > 4e3) return;
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (visited > 4e3) break;
+        visited++;
+        const name = entry.name;
+        if (name.startsWith(".") || IGNORED_DIRS.has(name)) continue;
+        const fullPath = join(dir, name);
+        if (entry.isDirectory()) {
+          walk(fullPath, depth + 1);
+          continue;
+        }
+        const relLower = relative(rootDir, fullPath).replace(/\\/g, "/").toLowerCase();
+        if (name.toLowerCase() === targetBaseLower || relLower === targetRelLower || relLower.endsWith("/" + targetRelLower)) {
+          try {
+            const mt = statSync(fullPath).mtimeMs;
+            if (mt > bestMtime) {
+              bestMtime = mt;
+              bestPath = fullPath;
+            }
+          } catch {
+            if (!bestPath) bestPath = fullPath;
+          }
+        }
+      }
+    };
+    walk(rootDir, 0);
+    return bestPath;
   }
   listWorkspaceFiles(rootDir, maxDepth = 4, maxFiles = 300) {
     const resolvedRoot = resolve(rootDir);

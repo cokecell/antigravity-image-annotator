@@ -83,4 +83,12 @@ test('extractPathFromDropPayloads extracts paths from all workspace, IDE, HTML, 
     }),
     { kind: 'path', value: 'E:/图片/测试.pdf' },
   );
+
+  // 7. HTML link text containing only bare filename (when Chromium strips file:// across origins)
+  assert.deepEqual(
+    mod.extractPathFromDropPayloads({
+      html: '<a class="file-link">甲南幼儿园_A1整体分析图_方案B样板.png</a>',
+    }),
+    { kind: 'path', value: '甲南幼儿园_A1整体分析图_方案B样板.png' },
+  );
 });

@@ -154,6 +154,14 @@ test('MCP App server: handshake, UI HTML, drag-drop path resolution, PDF chunkin
     assert.equal(loadedByAtRel.structuredContent.ok, true);
     assert.equal(loadedByAtRel.structuredContent.path, sampleImg.path);
 
+    // Bare filename lookup across nested workspace subdirectories
+    const loadedByBareName = await client.request('tools/call', {
+      name: 'app_load_file',
+      arguments: { filePath: sampleImg.name, workspaceDir: WORKSPACE_ROOT },
+    });
+    assert.equal(loadedByBareName.structuredContent.ok, true);
+    assert.equal(loadedByBareName.structuredContent.name, sampleImg.name);
+
     // 6. Verify loading a real PDF (including chunked transfer if >5MB)
     const largePdf =
       wsFiles.find((f) => f.kind === 'pdf' && f.size > 5 * 1024 * 1024) || samplePdf;

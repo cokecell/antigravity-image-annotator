@@ -165,6 +165,7 @@ const btnRefreshWorkspace = $<HTMLButtonElement>('btn-refresh-workspace');
 const workspaceList = $<HTMLElement>('workspace-list');
 
 const dropzone = $<HTMLElement>('dropzone');
+const stageEl = $<HTMLElement>('stage');
 const btnDzPick = $<HTMLButtonElement>('btn-dz-pick');
 const btnDzWorkspace = $<HTMLButtonElement>('btn-dz-workspace');
 const btnDzResume = $<HTMLButtonElement>('btn-dz-resume');
@@ -907,13 +908,14 @@ function renderWorkspaceList(): void {
   const activePath = (state.pdfDoc ? state.pdfSourcePath : state.originalPath).toLowerCase();
 
   for (const entry of filtered) {
-    const btn = document.createElement('button');
-    btn.className = 'ws-item';
-    btn.draggable = true;
+    const itemEl = document.createElement('div');
+    itemEl.className = 'ws-item';
+    itemEl.setAttribute('role', 'button');
+    itemEl.tabIndex = 0;
     if (activePath && activePath === entry.path.toLowerCase()) {
-      btn.classList.add('active');
+      itemEl.classList.add('active');
     }
-    btn.title = `${entry.path}\n（单击打开，或直接拖到右侧画布）`;
+    itemEl.title = `${entry.path}\n（按住左键拖到右侧画布，或单击直接打开）`;
 
     const rowEl = document.createElement('div');
     rowEl.className = 'ws-item-row';
@@ -933,23 +935,82 @@ function renderWorkspaceList(): void {
     subEl.className = 'ws-folder';
     subEl.textContent = `${entry.folder ? `${entry.folder} · ` : ''}${formatBytes(entry.size)}`;
 
-    btn.appendChild(rowEl);
-    btn.appendChild(subEl);
+    itemEl.appendChild(rowEl);
+    itemEl.appendChild(subEl);
 
-    btn.addEventListener('dragstart', (e) => {
-      if (!e.dataTransfer) return;
-      e.dataTransfer.effectAllowed = 'copy';
-      e.dataTransfer.setData('application/x-annotator-path', entry.path);
-      e.dataTransfer.setData('text/plain', entry.path);
+    // Custom pointer-event drag from workspace drawer -> right annotation stage
+    // (100% reliable in Electron/Chromium without HTML5 <button> drag quirks)
+    itemEl.addEventListener('pointerdown', (downEvt) => {
+      if (downEvt.button !== 0) return;
+      downEvt.preventDefault();
+
+      const startX = downEvt.clientX;
+      const startY = downEvt.clientY;
+      let dragging = false;
+      let ghost: HTMLDivElement | null = null;
+
+      const isOverStage = (cx: number, cy: number): boolean => {
+        const r = stageEl.getBoundingClientRect();
+        return cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
+      };
+
+      const onMove = (moveEvt: PointerEvent) => {
+        const dist = Math.hypot(moveEvt.clientX - startX, moveEvt.clientY - startY);
+        if (!dragging && dist >= 6) {
+          dragging = true;
+          itemEl.classList.add('dragging-source');
+          ghost = document.createElement('div');
+          ghost.className = 'drag-ghost';
+          ghost.textContent = `${entry.kind === 'pdf' ? '📕' : '🖼️'} ${entry.name}`;
+          document.body.appendChild(ghost);
+        }
+        if (dragging && ghost) {
+          ghost.style.left = `${moveEvt.clientX + 12}px`;
+          ghost.style.top = `${moveEvt.clientY + 12}px`;
+          dragOverlay.hidden = !isOverStage(moveEvt.clientX, moveEvt.clientY);
+        }
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onCancel, true);
+        itemEl.classList.remove('dragging-source');
+        if (ghost) {
+          ghost.remove();
+          ghost = null;
+        }
+        dragOverlay.hidden = true;
+      };
+
+      const onUp = (upEvt: PointerEvent) => {
+        const droppedOnStage = dragging && isOverStage(upEvt.clientX, upEvt.clientY);
+        const wasClick = !dragging;
+        cleanup();
+        if (droppedOnStage || wasClick) {
+          void loadLocalFileFromServer(entry.path);
+          if (wasClick && window.innerWidth < 680) {
+            workspaceDrawer.hidden = true;
+          }
+        }
+      };
+
+      const onCancel = () => {
+        cleanup();
+      };
+
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('pointercancel', onCancel, true);
     });
 
-    btn.addEventListener('click', () => {
-      void loadLocalFileFromServer(entry.path);
-      if (window.innerWidth < 680) {
-        workspaceDrawer.hidden = true;
+    itemEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        void loadLocalFileFromServer(entry.path);
       }
     });
-    workspaceList.appendChild(btn);
+    workspaceList.appendChild(itemEl);
   }
 }
 
@@ -1751,23 +1812,35 @@ function safeGetData(dt: DataTransfer, mime: string): string {
 
 let dragDepth = 0;
 
-window.addEventListener('dragenter', (e) => {
-  if (!e.dataTransfer) return;
-  e.preventDefault();
-  dragDepth++;
-  dragOverlay.hidden = false;
-});
+document.addEventListener(
+  'dragenter',
+  (e) => {
+    if (!e.dataTransfer) return;
+    e.preventDefault();
+    dragDepth++;
+    dragOverlay.hidden = false;
+  },
+  true,
+);
 
-window.addEventListener('dragover', (e) => {
-  if (!e.dataTransfer) return;
-  e.preventDefault();
-  e.dataTransfer.dropEffect = 'copy';
-});
+document.addEventListener(
+  'dragover',
+  (e) => {
+    if (!e.dataTransfer) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  },
+  true,
+);
 
-window.addEventListener('dragleave', () => {
-  dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) dragOverlay.hidden = true;
-});
+document.addEventListener(
+  'dragleave',
+  () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dragOverlay.hidden = true;
+  },
+  true,
+);
 
 window.addEventListener('dragend', () => {
   dragDepth = 0;
@@ -1779,11 +1852,13 @@ window.addEventListener('blur', () => {
   dragOverlay.hidden = true;
 });
 
-window.addEventListener('drop', async (e) => {
-  dragDepth = 0;
-  dragOverlay.hidden = true;
-  if (!e.dataTransfer) return;
-  e.preventDefault();
+document.addEventListener(
+  'drop',
+  async (e) => {
+    dragDepth = 0;
+    dragOverlay.hidden = true;
+    if (!e.dataTransfer) return;
+    e.preventDefault();
 
   // 1. Internal workspace drawer drag (fastest)
   const internalPath = safeGetData(e.dataTransfer, 'application/x-annotator-path');
@@ -1866,10 +1941,12 @@ window.addEventListener('drop', async (e) => {
   // 4. Fallback diagnostic toast
   const types = Array.from(e.dataTransfer.types || []);
   showToast(
-    `未识别到拖入文件路径（收到类型: ${types.join(', ') || '无'}）。可从左上角「工作区」直接拖入或点击打开`,
+    `未识别到拖入文件路径（收到类型: ${types.join(', ') || '无'}）。可从左上角「工作区」拖入或单击打开`,
     4500,
   );
-});
+  },
+  true,
+);
 
 // ---------------------------------------------------------------------------
 // Smart Ctrl+V Paste (Clipboard Image, PDF File, OR Copied File Path / URI)
