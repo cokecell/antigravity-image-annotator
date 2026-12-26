@@ -1,0 +1,12 @@
+{
+  "name": "image-annotator",
+  "displayName": "图片标注 (Image Annotator)",
+  "description": "在反重力侧边栏或全屏画板中直接拖入、粘贴或打开本地/生成图片，进行自由圈选、方框、椭圆、箭头、①②③编号批注与涂抹蒙版，并一键附到输入框或发送给 AI。",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开图片标注画板",
+    "打开工作区最新的一张图片让我圈点标注",
+    "读取我刚刚标注的图片并按编号逐项给出修改方案"
+  ]
+}

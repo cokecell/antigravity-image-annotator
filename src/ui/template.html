@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>图片标注 - Image Annotator</title>
+  <style>
+/*__INLINE_CSS__*/
+  </style>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Toolbar -->
+    <header class="toolbar">
+      <div class="toolbar-group">
+        <button id="btn-pick-file" class="tb-btn" title="选择本地图片">
+          <span class="ico">📂</span><span class="lbl">选图</span>
+        </button>
+        <button id="btn-toggle-workspace" class="tb-btn" title="浏览工作区图片">
+          <span class="ico">🗂️</span><span class="lbl">工作区</span>
+        </button>
+        <input id="file-input" type="file" accept="image/*" hidden />
+      </div>
+
+      <div class="tb-sep"></div>
+
+      <!-- Drawing Tools -->
+      <div class="toolbar-group" id="tool-group">
+        <button class="tb-btn tool-btn" data-tool="select" title="选择 / 拖动标注 (V)">
+          <span class="ico">↖</span>
+        </button>
+        <button class="tb-btn tool-btn active" data-tool="pen" title="画笔圈选 (P)">
+          <span class="ico">✏️</span>
+        </button>
+        <button class="tb-btn tool-btn" data-tool="rect" title="矩形框 (R)">
+          <span class="ico">▢</span>
+        </button>
+        <button class="tb-btn tool-btn" data-tool="ellipse" title="椭圆圈选 (O)">
+          <span class="ico">◯</span>
+        </button>
+        <button class="tb-btn tool-btn" data-tool="arrow" title="箭头指向 (A)">
+          <span class="ico">↗</span>
+        </button>
+        <button class="tb-btn tool-btn" data-tool="pin" title="编号图钉 ①②③ (N)">
+          <span class="ico">📍</span>
+        </button>
+        <button class="tb-btn tool-btn" data-tool="text" title="文字批注 (T)">
+          <span class="ico">T</span>
+        </button>
+        <button class="tb-btn tool-btn" data-tool="mask" title="涂抹重绘蒙版 Mask (M)">
+          <span class="ico">🖌️</span>
+        </button>
+      </div>
+
+      <div class="tb-sep"></div>
+
+      <!-- Colors & Width -->
+      <div class="toolbar-group" id="color-group">
+        <button class="color-dot active" data-color="#ef4444" style="--dot:#ef4444" title="红色"></button>
+        <button class="color-dot" data-color="#f59e0b" style="--dot:#f59e0b" title="琥珀黄"></button>
+        <button class="color-dot" data-color="#3b82f6" style="--dot:#3b82f6" title="蓝色"></button>
+        <button class="color-dot" data-color="#22c55e" style="--dot:#22c55e" title="绿色"></button>
+      </div>
+
+      <div class="toolbar-group" id="width-group">
+        <button class="tb-btn size-btn" data-width="2" title="细线">细</button>
+        <button class="tb-btn size-btn active" data-width="4" title="中线">中</button>
+        <button class="tb-btn size-btn" data-width="8" title="粗线">粗</button>
+      </div>
+
+      <div class="tb-sep"></div>
+
+      <!-- Edit actions -->
+      <div class="toolbar-group">
+        <button id="btn-toggle-badges" class="tb-btn active" title="自动显示 ①②③ 编号">#编号</button>
+        <button id="btn-undo" class="tb-btn" title="撤销 (Ctrl+Z)" disabled>↩</button>
+        <button id="btn-redo" class="tb-btn" title="重做 (Ctrl+Y)" disabled>↪</button>
+        <button id="btn-clear" class="tb-btn danger" title="清空标注" disabled>清空</button>
+      </div>
+    </header>
+
+    <!-- Main Body: Workspace Drawer + Canvas Viewport -->
+    <div class="main-area">
+      <!-- Collapsible Workspace Image Drawer -->
+      <aside id="workspace-drawer" class="workspace-drawer" hidden>
+        <div class="drawer-head">
+          <span class="drawer-title">工作区图片</span>
+          <button id="btn-close-drawer" class="icon-btn" title="收起">✕</button>
+        </div>
+        <div class="drawer-controls">
+          <input id="workspace-dir-input" class="text-input" type="text" placeholder="输入目录路径后回车..." />
+          <button id="btn-refresh-workspace" class="tb-btn" title="刷新列表">↻</button>
+        </div>
+        <div class="drawer-search">
+          <input id="workspace-filter-input" class="text-input" type="search" placeholder="筛选文件名或文件夹..." />
+        </div>
+        <div id="workspace-list" class="workspace-list">
+          <div class="empty-hint">点击刷新加载目录中的图片</div>
+        </div>
+      </aside>
+
+      <!-- Canvas Stage -->
+      <main id="stage" class="stage">
+        <!-- Empty Dropzone -->
+        <div id="dropzone" class="dropzone">
+          <div class="dropzone-card">
+            <div class="dz-icon">🖼️</div>
+            <div class="dz-title">拖入图片到这里，或按 <kbd>Ctrl</kbd>+<kbd>V</kbd> 粘贴截图</div>
+            <div class="dz-sub">支持 PNG / JPG / WebP / GIF · 自动保留干净原图 + 导出标注合成图与编号坐标</div>
+            <div class="dz-actions">
+              <button id="btn-dz-pick" class="primary-btn">📂 选择本地图片</button>
+              <button id="btn-dz-workspace" class="secondary-btn">🗂️ 从工作区选图</button>
+              <button id="btn-dz-resume" class="secondary-btn" hidden>⏱️ 恢复上次标注</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Interactive Canvas Container -->
+        <div id="canvas-wrap" class="canvas-wrap" hidden>
+          <canvas id="canvas"></canvas>
+
+          <!-- Floating Zoom & Image Info Pill -->
+          <div class="floating-hud">
+            <span id="image-meta" class="meta-text"></span>
+            <div class="hud-sep"></div>
+            <button id="btn-zoom-out" class="hud-btn" title="缩小">−</button>
+            <button id="btn-zoom-fit" class="hud-btn" title="适应窗口 (0)">适应</button>
+            <button id="btn-zoom-100" class="hud-btn" title="1:1 原尺寸 (1)">100%</button>
+            <button id="btn-zoom-in" class="hud-btn" title="放大">+</button>
+          </div>
+
+          <!-- Inline Note Popover for active annotation -->
+          <div id="note-popover" class="note-popover" hidden>
+            <span id="note-badge" class="note-badge">1</span>
+            <input id="note-input" class="note-input" type="text" placeholder="写一句修改说明（回车确认，可留空）..." />
+            <button id="btn-note-ok" class="hud-btn primary" title="确认">✓</button>
+            <button id="btn-note-del" class="hud-btn danger" title="删除此标注">🗑</button>
+          </div>
+        </div>
+
+        <!-- Full-stage Drag Overlay -->
+        <div id="drag-overlay" class="drag-overlay" hidden>
+          <div class="drag-overlay-box">松开鼠标即可载入图片进行标注</div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Annotation Chips Strip -->
+    <section id="ann-strip" class="ann-strip" hidden>
+      <div class="ann-strip-header">
+        <span id="ann-count-label" class="ann-count-label">已标注 0 处</span>
+        <span class="ann-tip">点击标签选中/编辑说明 · 按住空格拖动画布 · 滚轮缩放</span>
+      </div>
+      <div id="ann-list" class="ann-list"></div>
+    </section>
+
+    <!-- Bottom Action Bar -->
+    <footer class="footer">
+      <input
+        id="summary-note"
+        class="summary-input"
+        type="text"
+        placeholder="补充整体修改要求（可选，例如：保持光影不变，只改红圈部分）..."
+      />
+      <div class="footer-actions">
+        <button id="btn-download" class="secondary-btn" title="保存并下载标注图 PNG" disabled>
+          💾 导出
+        </button>
+        <button id="btn-attach" class="secondary-btn" title="附到反重力聊天输入框上方作为上下文胶囊" disabled>
+          📎 附到输入框
+        </button>
+        <button id="btn-clear-attach" class="icon-btn" title="清除已附加到输入框的标注" hidden>✕</button>
+        <button id="btn-send" class="primary-btn" title="导出并立即发送给当前对话的 AI" disabled>
+          🚀 直接发送
+        </button>
+      </div>
+    </footer>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="toast" hidden></div>
+  </div>
+
+  <script>
+/*__INLINE_JS__*/
+  </script>
+</body>
+</html>
