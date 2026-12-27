@@ -9,6 +9,7 @@ import { AnnotatorStorage, hashKey } from './storage.js';
 
 const APP_URI = 'ui://image-annotator/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
+const STDIO_MAX_BUFFER_BYTES = 128 * 1024 * 1024; // 128 MB safety ceiling for large inline payloads
 
 function getCliArg(prefix: string): string | undefined {
   const hit = process.argv.find((arg) => arg.startsWith(prefix));
@@ -66,7 +67,7 @@ function readAppHtml(): string {
 const server = new McpServer(
   {
     name: 'image-annotator',
-    version: '0.3.0',
+    version: '0.4.0',
   },
   {
     capabilities: {
@@ -122,7 +123,7 @@ server.registerTool(
   {
     title: '打开图片 / PDF 标注画板',
     description:
-      '打开交互式图片与 PDF 标注画板（支持拖入图片或 PDF、Ctrl+V 粘贴截图/路径或打开工作区文件，使用画笔圈选、方框、椭圆、箭头、①②③编号批注与涂抹蒙版，并一键附到输入框或发送给 AI）。',
+      '打开交互式图片与 PDF 标注画板（支持单图、多页 PDF 以及多图批量打包标注，可拖入图片或 PDF、Ctrl+V 粘贴截图/路径或从工作区选择，使用画笔圈选、方框、椭圆、箭头、①②③编号批注与涂抹蒙版，并一键附到输入框或直接发送给 AI）。',
     inputSchema: {
       imagePath: z
         .string()
@@ -132,6 +133,10 @@ server.registerTool(
         .string()
         .optional()
         .describe('可选：imagePath 的别名，直接载入本地图片或 PDF 路径'),
+      filePaths: z
+        .array(z.string())
+        .optional()
+        .describe('可选：一次载入多张本地图片或 PDF 进入多图打包清单，适合批量审图与修改'),
       workspaceDir: z
         .string()
         .optional()
@@ -161,9 +166,14 @@ server.registerTool(
     },
   },
   async (args) => {
+    const initialImagePaths = (args?.filePaths ?? [])
+      .filter((p): p is string => Boolean(p && existsSync(p)))
+      .map((p) => resolve(p));
     const requestedPath = args?.filePath || args?.imagePath;
     const initialImagePath =
-      requestedPath && existsSync(requestedPath) ? resolve(requestedPath) : '';
+      requestedPath && existsSync(requestedPath)
+        ? resolve(requestedPath)
+        : initialImagePaths[0] || '';
     const workspaceDir =
       args?.workspaceDir && existsSync(args.workspaceDir)
         ? resolve(args.workspaceDir)
@@ -176,18 +186,24 @@ server.registerTool(
     }
 
     const lastSession = storage.loadLastSession();
+    const savedLang = storage.loadSavedLang();
 
-    const textMsg = initialImagePath
-      ? `已在标注画板中准备载入文件：${initialImagePath}。请在画板中圈点标注后点击「附到输入框」或「直接发送」。`
-      : '已打开图片 / PDF 标注画板。可直接拖入图片或 PDF、按 Ctrl+V 粘贴截图/文件路径，或在「工作区」中选择文件开始标注。';
+    const textMsg =
+      initialImagePaths.length > 1
+        ? `已在标注画板中准备批量载入 ${initialImagePaths.length} 个文件。请在画板中逐张圈点标注后点击「打包附到输入框」或「打包发送」。`
+        : initialImagePath
+          ? `已在标注画板中准备载入文件：${initialImagePath}。请在画板中圈点标注后点击「附到输入框」或「直接发送」。`
+          : '已打开图片 / PDF 标注画板。可直接拖入单张或多张图片/PDF、按 Ctrl+V 粘贴截图/文件路径，或在「工作区」中选择文件开始标注。';
 
     return {
       content: [{ type: 'text', text: textMsg }],
       structuredContent: {
         initialImagePath,
+        initialImagePaths,
         workspaceDir,
         prompt: args?.prompt ?? '',
         lastSession,
+        savedLang,
       },
     };
   },
@@ -375,20 +391,55 @@ server.registerTool(
 );
 
 server.registerTool(
+  'app_stage_blob_chunk',
+  {
+    title: 'Stage large upload or export payload chunk',
+    description: 'Write one chunk of a large base64 or data URL payload to temporary staging storage',
+    inputSchema: {
+      blobId: z.string(),
+      chunkIndex: z.number().int().min(0),
+      data: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    try {
+      const res = storage.writeBlobChunk(args.blobId, args.chunkIndex, args.data);
+      return {
+        content: [{ type: 'text', text: `Staged chunk ${args.chunkIndex}` }],
+        structuredContent: { ok: true, ...res },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: message }],
+        structuredContent: { ok: false, error: message },
+      };
+    }
+  },
+);
+
+server.registerTool(
   'app_save_upload',
   {
     title: 'Save uploaded source image or PDF',
     description: 'Persist a dragged or pasted clean source file to plugin data storage',
     inputSchema: {
       imageName: z.string(),
-      dataUrl: z.string(),
+      dataUrl: z.string().optional(),
+      blobId: z.string().optional(),
       mimeHint: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args) => {
     try {
-      const saved = storage.saveUploadedSource(args.imageName, args.dataUrl, args.mimeHint);
+      const dataUrlOrBase64 = args.blobId ? storage.consumeBlob(args.blobId) : args.dataUrl;
+      if (!dataUrlOrBase64) {
+        throw new Error('缺少上传数据 (dataUrl / blobId)');
+      }
+      const saved = storage.saveUploadedSource(args.imageName, dataUrlOrBase64, args.mimeHint);
       return {
         content: [{ type: 'text', text: `Saved ${saved.name}` }],
         structuredContent: { ok: true, ...saved },
@@ -488,15 +539,20 @@ server.registerTool(
       imageName: z.string(),
       originalPath: z.string().optional(),
       originalDataUrl: z.string().optional(),
+      originalBlobId: z.string().optional(),
       sourcePdfPath: z.string().optional(),
       pdfPage: z.number().int().min(1).optional(),
       pdfTotalPages: z.number().int().min(1).optional(),
-      annotatedDataUrl: z.string(),
+      annotatedDataUrl: z.string().optional(),
+      annotatedBlobId: z.string().optional(),
       maskDataUrl: z.string().optional(),
+      maskBlobId: z.string().optional(),
       width: z.number(),
       height: z.number(),
       annotations: z.array(ExportAnnotationSummarySchema),
       summaryNote: z.string().optional(),
+      batchId: z.string().optional(),
+      batchIndex: z.number().int().min(1).max(200).optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -518,6 +574,71 @@ server.registerTool(
   },
 );
 
+const BatchItemExportSummarySchema = z.object({
+  index: z.number().int().min(1),
+  imageName: z.string(),
+  width: z.number(),
+  height: z.number(),
+  originalPath: z.string(),
+  sourcePdfPath: z.string().optional(),
+  pdfPage: z.number().int().min(1).optional(),
+  pdfTotalPages: z.number().int().min(1).optional(),
+  annotatedPath: z.string(),
+  maskPath: z.string().optional(),
+  itemNote: z.string().optional(),
+  annotations: z.array(ExportAnnotationSummarySchema),
+});
+
+server.registerTool(
+  'app_finalize_batch',
+  {
+    title: 'Finalize multi-image batch annotation package',
+    description: 'Write batch.json and batch.md combining multiple exported annotated images or PDF pages',
+    inputSchema: {
+      batchId: z.string(),
+      globalSummaryNote: z.string().optional(),
+      items: z.array(BatchItemExportSummarySchema).min(1),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    try {
+      const payload = storage.finalizeBatchExport(args);
+      return {
+        content: [{ type: 'text', text: payload.markdownSummary }],
+        structuredContent: { ok: true, ...payload },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: message }],
+        structuredContent: { ok: false, error: message },
+      };
+    }
+  },
+);
+
+server.registerTool(
+  'app_save_settings',
+  {
+    title: 'Save UI preferences',
+    description: 'Persist user UI preferences such as display language',
+    inputSchema: {
+      lang: z.enum(['zh', 'en']).optional(),
+      lastWorkspaceDir: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    storage.saveSettings(args);
+    return {
+      content: [{ type: 'text', text: 'Settings saved' }],
+      structuredContent: { ok: true },
+    };
+  },
+);
+
 server.registerTool(
   'app_get_last_session',
   {
@@ -529,18 +650,25 @@ server.registerTool(
   async () => {
     const lastSession = storage.loadLastSession();
     const defaultWorkspaceDir = resolveDefaultWorkspaceDir();
+    const savedLang = storage.loadSavedLang();
     return {
       content: [{ type: 'text', text: 'Session loaded' }],
       structuredContent: {
         lastSession,
         defaultWorkspaceDir,
+        savedLang,
       },
     };
   },
 );
 
 async function main() {
-  const transport = new StdioServerTransport();
+  const transport = new StdioServerTransport(process.stdin, process.stdout, {
+    maxBufferSize: STDIO_MAX_BUFFER_BYTES,
+  });
+  transport.onerror = (err) => {
+    console.error('[image-annotator] transport error:', err);
+  };
   await server.connect(transport);
 }
 

@@ -448,6 +448,57 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.ws-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ws-mark-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ws-batch-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid var(--bd-1);
+  background: var(--bg-1);
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.ws-batch-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-1));
+}
+
+.ws-batch-btn.in-batch {
+  border-color: var(--success);
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 12%, var(--bg-1));
+}
+
 .empty-hint {
   padding: 18px 10px;
   text-align: center;
@@ -582,7 +633,7 @@ kbd {
 .meta-text {
   font-size: 11px;
   color: var(--fg-2);
-  max-width: 180px;
+  max-width: 280px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -722,6 +773,196 @@ kbd {
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
 }
 
+/* Multi-Image Batch Packaging Strip */
+.batch-bar {
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-2));
+  border-top: 1px solid var(--bd-1);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.batch-bar[hidden] {
+  display: none;
+}
+
+.batch-bar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.batch-count-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.batch-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.batch-mini-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--bd-1);
+  background: var(--bg-1);
+  color: var(--fg-1);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.batch-mini-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.batch-mini-btn.danger:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.batch-list {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.batch-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--bd-1);
+  background: var(--bg-1);
+  color: var(--fg-1);
+  cursor: pointer;
+  flex-shrink: 0;
+  max-width: 210px;
+  transition: border-color 0.12s, background 0.12s, opacity 0.12s;
+}
+
+.batch-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--bd-1));
+}
+
+.batch-card.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-1));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.batch-card.unchecked {
+  opacity: 0.52;
+}
+
+.batch-card-check {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.batch-card-thumb {
+  width: 40px;
+  height: 30px;
+  border-radius: 4px;
+  background: var(--bg-3);
+  border: 1px solid var(--bd-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--fg-2);
+}
+
+.batch-card-thumb.is-pdf {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--bg-3));
+}
+
+.batch-card-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.batch-card-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.batch-card-name {
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 96px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.batch-card-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--fg-3);
+}
+
+.batch-card-badge {
+  padding: 0 5px;
+  height: 15px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.batch-card-badge.empty {
+  background: var(--bg-3);
+  color: var(--fg-2);
+}
+
+.batch-card-rm {
+  border: none;
+  background: transparent;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.batch-card-rm:hover {
+  color: var(--danger);
+}
+
 /* Annotation Chips Strip */
 .ann-strip {
   background: var(--bg-2);
@@ -797,6 +1038,13 @@ kbd {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+
+.ann-chip-text {
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ann-chip-del {

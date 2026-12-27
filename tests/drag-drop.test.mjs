@@ -92,3 +92,26 @@ test('extractPathFromDropPayloads extracts paths from all workspace, IDE, HTML, 
     { kind: 'path', value: '甲南幼儿园_A1整体分析图_方案B样板.png' },
   );
 });
+
+test('extractPathsFromDropPayloads extracts multiple paths from uri-list and ResourceURLs', () => {
+  const fromUriList = mod.extractPathsFromDropPayloads({
+    uriList:
+      'file:///E:/%E5%9B%BE%E7%89%87/01.png\r\nfile:///E:/%E5%9B%BE%E7%89%87/02.png\r\nfile:///E:/%E5%9B%BE%E7%89%87/03.pdf\r\n',
+  });
+  assert.deepEqual(fromUriList, [
+    { kind: 'path', value: 'E:/图片/01.png' },
+    { kind: 'path', value: 'E:/图片/02.png' },
+    { kind: 'path', value: 'E:/图片/03.pdf' },
+  ]);
+
+  const fromResourceUrls = mod.extractPathsFromDropPayloads({
+    resourceUrls: JSON.stringify([
+      'file:///E:/%E5%9B%BE%E7%89%87/a.png',
+      'file:///E:/%E5%9B%BE%E7%89%87/b.png',
+    ]),
+  });
+  assert.deepEqual(fromResourceUrls, [
+    { kind: 'path', value: 'E:/图片/a.png' },
+    { kind: 'path', value: 'E:/图片/b.png' },
+  ]);
+});

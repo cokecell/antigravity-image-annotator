@@ -5,10 +5,12 @@ import {
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import {
   detectKindFromName,
-  extractPathFromDropPayloads,
+  extractPathsFromDropPayloads,
   normalizeDroppedPath,
   summarizeAnnotations,
   type AnnotationItem,
+  type BatchExportResultPayload,
+  type BatchItemExportSummary,
   type DraftState,
   type DrawableType,
   type ExportResultPayload,
@@ -42,6 +44,24 @@ interface PdfPageMemory {
   summaryNote: string;
 }
 
+interface BatchEntry {
+  key: string;
+  kind: 'image' | 'pdf-page';
+  imageName: string;
+  originalPath: string;
+  sourcePdfPath: string;
+  pdfPage?: number;
+  pdfTotalPages?: number;
+  pdfHighDpi?: boolean;
+  width: number;
+  height: number;
+  annotations: AnnotationItem[];
+  itemNote: string;
+  thumbDataUrl: string;
+  checked: boolean;
+  memoryDataUrl?: string;
+}
+
 interface AppState {
   connected: boolean;
   canServerTools: boolean;
@@ -70,6 +90,11 @@ interface AppState {
   pdfTotalPages: number;
   pdfHighDpi: boolean;
   pdfPageMemory: Map<number, PdfPageMemory>;
+
+  // Multi-image / multi-page batch packaging state
+  batchItems: BatchEntry[];
+  batchOpen: boolean;
+  batchSummaryNote: string;
 
   annotations: AnnotationItem[];
   selectedId: string | null;
@@ -123,6 +148,10 @@ const state: AppState = {
   pdfHighDpi: false,
   pdfPageMemory: new Map(),
 
+  batchItems: [],
+  batchOpen: false,
+  batchSummaryNote: '',
+
   annotations: [],
   selectedId: null,
   undoStack: [],
@@ -149,6 +178,8 @@ const state: AppState = {
 const fileInput = $<HTMLInputElement>('file-input');
 const btnPickFile = $<HTMLButtonElement>('btn-pick-file');
 const btnToggleWorkspace = $<HTMLButtonElement>('btn-toggle-workspace');
+const btnBatch = $<HTMLButtonElement>('btn-batch');
+const btnBatchLbl = $<HTMLElement>('btn-batch-lbl');
 const btnToggleBadges = $<HTMLButtonElement>('btn-toggle-badges');
 const btnUndo = $<HTMLButtonElement>('btn-undo');
 const btnRedo = $<HTMLButtonElement>('btn-redo');
@@ -196,6 +227,13 @@ const noteBadge = $<HTMLElement>('note-badge');
 const noteInput = $<HTMLInputElement>('note-input');
 const btnNoteOk = $<HTMLButtonElement>('btn-note-ok');
 const btnNoteDel = $<HTMLButtonElement>('btn-note-del');
+
+const batchBar = $<HTMLElement>('batch-bar');
+const batchCountLabel = $<HTMLElement>('batch-count-label');
+const btnBatchAddCurrent = $<HTMLButtonElement>('btn-batch-add-current');
+const btnBatchAddFiles = $<HTMLButtonElement>('btn-batch-add-files');
+const btnBatchClear = $<HTMLButtonElement>('btn-batch-clear');
+const batchList = $<HTMLElement>('batch-list');
 
 const annStrip = $<HTMLElement>('ann-strip');
 const annCountLabel = $<HTMLElement>('ann-count-label');
@@ -280,6 +318,10 @@ function applyUiLanguage(lang: UiLang): void {
   btnToggleWorkspace.title = s.workspaceTitle;
   const wsLbl = btnToggleWorkspace.querySelector('.lbl');
   if (wsLbl) wsLbl.textContent = s.workspace;
+  btnBatch.title = s.batchBtnTitle;
+  btnBatchAddCurrent.textContent = s.batchAddCurrent;
+  btnBatchAddFiles.textContent = s.batchAddFiles;
+  btnBatchClear.textContent = s.batchClear;
 
   const toolTitles: Record<ToolType, string> = {
     select: s.toolSelect,
@@ -366,14 +408,13 @@ function applyUiLanguage(lang: UiLang): void {
   setText('.drag-overlay-box', s.dragOverlayText);
   setText('.ann-tip', s.annTip);
 
-  summaryInput.placeholder = s.summaryPlaceholder;
-  btnDownload.textContent = s.btnDownload;
+  summaryInput.placeholder = isBatchMode() ? s.summaryPlaceholderBatch : s.summaryPlaceholder;
   btnDownload.title = s.btnDownloadTitle;
   btnAttach.title = s.btnAttachTitle;
   btnClearAttach.title = s.btnClearAttachTitle;
-  btnSend.textContent = s.btnSend;
   btnSend.title = s.btnSendTitle;
 
+  renderBatchBar();
   syncCapabilityButtons();
   renderAnnotationStrip();
   renderPdfBar();
@@ -383,7 +424,7 @@ function applyUiLanguage(lang: UiLang): void {
 // ---------------------------------------------------------------------------
 // MCP App SDK Bridge
 // ---------------------------------------------------------------------------
-const app = new App({ name: 'image-annotator', version: '0.3.0' }, {});
+const app = new App({ name: 'image-annotator', version: '0.4.0' }, {});
 
 async function callServer<T = Record<string, unknown>>(
   name: string,
@@ -397,6 +438,27 @@ async function callServer<T = Record<string, unknown>>(
     throw new Error(msg);
   }
   return (result.structuredContent as T) ?? null;
+}
+
+const UPLOAD_CHUNK_CHARS = 1_500_000; // ~1.5 MB per RPC chunk (well below stdio/IPC limits)
+const INLINE_PAYLOAD_MAX_CHARS = 2_000_000; // Stage payloads exceeding ~2 MB total
+const SINGLE_BLOB_STAGE_THRESHOLD = 512_000;
+
+async function stageBlobToServer(data: string): Promise<string> {
+  const blobId = `b_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const totalChunks = Math.max(1, Math.ceil(data.length / UPLOAD_CHUNK_CHARS));
+  for (let i = 0; i < totalChunks; i++) {
+    const chunk = data.slice(i * UPLOAD_CHUNK_CHARS, (i + 1) * UPLOAD_CHUNK_CHARS);
+    const res = await callServer<{ ok: boolean; error?: string }>('app_stage_blob_chunk', {
+      blobId,
+      chunkIndex: i,
+      data: chunk,
+    });
+    if (!res?.ok) {
+      throw new Error(res?.error || `Chunked upload failed (${i + 1}/${totalChunks})`);
+    }
+  }
+  return blobId;
 }
 
 async function fetchPdfAssetFromServer(
@@ -423,6 +485,7 @@ function scheduleDraftSave(): void {
     });
     renderPdfBar();
   }
+  syncCurrentItemToBatch();
   if (!state.canServerTools) return;
   window.clearTimeout(draftSaveTimer);
   draftSaveTimer = window.setTimeout(async () => {
@@ -467,8 +530,10 @@ app.ontoolresult = async (result) => {
   const sc = result.structuredContent as
     | {
         initialImagePath?: string;
+        initialImagePaths?: string[];
         workspaceDir?: string;
         prompt?: string;
+        savedLang?: UiLang;
         lastSession?: {
           originalPath?: string;
           imageName?: string;
@@ -479,8 +544,13 @@ app.ontoolresult = async (result) => {
     | undefined;
   if (!sc) return;
 
+  if (sc.savedLang && !state.langPinnedByUser) {
+    state.langPinnedByUser = true;
+    applyUiLanguage(sc.savedLang);
+  }
   if (sc.prompt) {
     state.summaryNote = sc.prompt;
+    state.batchSummaryNote = sc.prompt;
     summaryInput.value = sc.prompt;
   }
   if (sc.workspaceDir) {
@@ -493,7 +563,9 @@ app.ontoolresult = async (result) => {
     const pageHint = sc.lastSession.pdfPage ? ` P${sc.lastSession.pdfPage}` : '';
     btnDzResume.textContent = `${t().dzResumePrefix} (${sc.lastSession.imageName || t().dzDraftFallback}${pageHint})`;
   }
-  if (sc.initialImagePath) {
+  if (sc.initialImagePaths && sc.initialImagePaths.length > 1) {
+    await loadMultipleLocalPaths(sc.initialImagePaths);
+  } else if (sc.initialImagePath) {
     await loadLocalFileFromServer(sc.initialImagePath);
   } else if (sc.workspaceDir && window.innerWidth >= 620 && workspaceDrawer.hidden) {
     toggleWorkspaceDrawer(true);
@@ -501,14 +573,17 @@ app.ontoolresult = async (result) => {
 };
 
 function syncCapabilityButtons(): void {
-  const hasImage = Boolean(state.img);
-  btnDownload.disabled = !hasImage || state.busy;
+  const checkedBatch = getCheckedBatchItems();
+  const batchMode = checkedBatch.length >= 2;
+  const hasExportable = Boolean(state.img) || checkedBatch.length > 0;
+  btnDownload.disabled = !hasExportable || state.busy;
+  btnDownload.textContent = batchMode ? t().btnDownloadBatch(checkedBatch.length) : t().btnDownload;
 
   if (state.connected) {
     btnAttach.hidden = !state.canUpdateContext;
     btnSend.hidden = !state.canMessage;
-    btnAttach.disabled = !hasImage || state.busy || !state.canUpdateContext;
-    btnSend.disabled = !hasImage || state.busy || !state.canMessage;
+    btnAttach.disabled = !hasExportable || state.busy || !state.canUpdateContext;
+    btnSend.disabled = !hasExportable || state.busy || !state.canMessage;
     btnToggleWorkspace.hidden = !state.canServerTools;
     btnDzWorkspace.hidden = !state.canServerTools;
   } else {
@@ -519,8 +594,16 @@ function syncCapabilityButtons(): void {
   }
 
   btnAttach.classList.toggle('attached', state.contextAttached);
-  btnAttach.textContent = state.contextAttached ? t().btnAttached : t().btnAttach;
+  btnAttach.textContent = batchMode
+    ? state.contextAttached
+      ? t().btnAttachedBatch(checkedBatch.length)
+      : t().btnAttachBatch(checkedBatch.length)
+    : state.contextAttached
+      ? t().btnAttached
+      : t().btnAttach;
+  btnSend.textContent = batchMode ? t().btnSendBatch(checkedBatch.length) : t().btnSend;
   btnClearAttach.hidden = !state.contextAttached;
+  summaryInput.placeholder = batchMode ? t().summaryPlaceholderBatch : t().summaryPlaceholder;
 }
 
 async function initMcpBridge(): Promise<void> {
@@ -554,7 +637,12 @@ async function initMcpBridge(): Promise<void> {
           pdfPage?: number;
         } | null;
         defaultWorkspaceDir?: string;
+        savedLang?: UiLang;
       }>('app_get_last_session', {});
+      if (session?.savedLang && !state.langPinnedByUser) {
+        state.langPinnedByUser = true;
+        applyUiLanguage(session.savedLang);
+      }
       if (session?.defaultWorkspaceDir && !state.workspaceDir) {
         state.workspaceDir = session.defaultWorkspaceDir;
         workspaceDirInput.value = session.defaultWorkspaceDir;
@@ -573,6 +661,611 @@ async function initMcpBridge(): Promise<void> {
     console.warn('[image-annotator] MCP connect skipped/failed:', err);
     syncCapabilityButtons();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Image / Multi-Page Batch Packaging Queue
+// ---------------------------------------------------------------------------
+function getCheckedBatchItems(): BatchEntry[] {
+  return state.batchItems.filter((item) => item.checked);
+}
+
+function isBatchMode(): boolean {
+  return getCheckedBatchItems().length >= 2;
+}
+
+function findMatchingBatchEntry(params: {
+  key?: string;
+  originalPath?: string;
+  sourcePdfPath?: string;
+  pdfPage?: number;
+}): BatchEntry | undefined {
+  if (params.key) {
+    const byKey = state.batchItems.find((b) => b.key === params.key);
+    if (byKey) return byKey;
+  }
+  const normPdf = params.sourcePdfPath?.toLowerCase();
+  if (normPdf && params.pdfPage) {
+    const byPdf = state.batchItems.find(
+      (b) =>
+        b.kind === 'pdf-page' &&
+        b.sourcePdfPath.toLowerCase() === normPdf &&
+        (b.pdfPage || 1) === params.pdfPage,
+    );
+    if (byPdf) return byPdf;
+  }
+  const normOrig = params.originalPath?.toLowerCase();
+  if (normOrig && !normPdf) {
+    return state.batchItems.find(
+      (b) => b.kind === 'image' && b.originalPath.toLowerCase() === normOrig,
+    );
+  }
+  return undefined;
+}
+
+function syncCurrentItemToBatch(options?: { forceAdd?: boolean; silent?: boolean }): BatchEntry | null {
+  if (!state.img || !state.imageKey) return null;
+  const isPdf = Boolean(state.pdfDoc);
+  const existing = findMatchingBatchEntry({
+    key: state.imageKey,
+    originalPath: isPdf ? undefined : state.originalPath || undefined,
+    sourcePdfPath: isPdf ? state.pdfSourcePath || undefined : undefined,
+    pdfPage: isPdf ? state.pdfPage : undefined,
+  });
+
+  const shouldInclude = Boolean(existing) || Boolean(options?.forceAdd) || state.annotations.length > 0;
+  if (!shouldInclude) return null;
+
+  const prevCount = state.batchItems.length;
+  let entry = existing;
+  if (!entry) {
+    const thumb = downscaleToThumb(state.img);
+    entry = {
+      key: state.imageKey,
+      kind: isPdf ? 'pdf-page' : 'image',
+      imageName: state.imageName,
+      originalPath: isPdf ? '' : state.originalPath,
+      sourcePdfPath: isPdf ? state.pdfSourcePath : '',
+      pdfPage: isPdf ? state.pdfPage : undefined,
+      pdfTotalPages: isPdf ? state.pdfTotalPages : undefined,
+      pdfHighDpi: isPdf ? state.pdfHighDpi : undefined,
+      width: state.img.naturalWidth,
+      height: state.img.naturalHeight,
+      annotations: cloneAnnotations(state.annotations),
+      itemNote: state.summaryNote,
+      thumbDataUrl: thumb,
+      checked: true,
+      memoryDataUrl: !state.originalPath && !state.pdfSourcePath ? state.originalDataUrl : undefined,
+    };
+    state.batchItems.push(entry);
+  } else {
+    entry.key = state.imageKey;
+    entry.imageName = state.imageName;
+    if (!isPdf && state.originalPath) entry.originalPath = state.originalPath;
+    if (isPdf && state.pdfSourcePath) entry.sourcePdfPath = state.pdfSourcePath;
+    if (isPdf) {
+      entry.pdfPage = state.pdfPage;
+      entry.pdfTotalPages = state.pdfTotalPages;
+      entry.pdfHighDpi = state.pdfHighDpi;
+    }
+    entry.width = state.img.naturalWidth;
+    entry.height = state.img.naturalHeight;
+    entry.annotations = cloneAnnotations(state.annotations);
+    if (!isBatchMode()) {
+      entry.itemNote = state.summaryNote;
+    }
+    if (!entry.thumbDataUrl) {
+      entry.thumbDataUrl = downscaleToThumb(state.img);
+    }
+    if (!entry.originalPath && !entry.sourcePdfPath) {
+      entry.memoryDataUrl = state.originalDataUrl;
+    }
+  }
+
+  // Carry any typed single-image prompt into global batch prompt when entering >=2 items
+  if (prevCount < 2 && state.batchItems.length >= 2) {
+    if (!state.batchSummaryNote && state.summaryNote.trim()) {
+      state.batchSummaryNote = state.summaryNote.trim();
+    }
+    state.batchOpen = true;
+  }
+
+  if (!options?.silent) {
+    renderBatchBar();
+    updateWorkspaceBatchBadges();
+    syncCapabilityButtons();
+  }
+  return entry;
+}
+
+function removeBatchEntry(key: string): void {
+  const idx = state.batchItems.findIndex((b) => b.key === key);
+  if (idx === -1) return;
+  state.batchItems.splice(idx, 1);
+  if (state.batchItems.length === 0) {
+    state.batchOpen = false;
+  }
+  renderBatchBar();
+  updateWorkspaceBatchBadges();
+  syncCapabilityButtons();
+}
+
+function clearBatchQueue(): void {
+  state.batchItems = [];
+  state.batchOpen = false;
+  renderBatchBar();
+  updateWorkspaceBatchBadges();
+  syncCapabilityButtons();
+  showToast(t().toastBatchCleared);
+}
+
+async function switchToBatchEntry(entry: BatchEntry): Promise<void> {
+  if (state.busy) return;
+  if (entry.key === state.imageKey && state.img) return;
+  syncCurrentItemToBatch({ silent: true });
+
+  if (entry.kind === 'pdf-page') {
+    const isSameOpenPdf =
+      Boolean(state.pdfDoc) &&
+      ((Boolean(entry.sourcePdfPath) &&
+        entry.sourcePdfPath.toLowerCase() === state.pdfSourcePath.toLowerCase()) ||
+        (!entry.sourcePdfPath &&
+          Boolean(state.pdfBaseKey) &&
+          entry.key.startsWith(`${state.pdfBaseKey}_p`)));
+    if (isSameOpenPdf) {
+      await goToPdfPage(entry.pdfPage || 1);
+      return;
+    }
+    if (entry.sourcePdfPath && state.canServerTools) {
+      await loadLocalFileFromServer(entry.sourcePdfPath, entry.pdfPage || 1);
+      return;
+    }
+    if (entry.memoryDataUrl) {
+      await applyCanvasBitmap({
+        dataUrl: entry.memoryDataUrl,
+        name: entry.imageName,
+        originalPath: entry.originalPath,
+        imageKey: entry.key,
+      });
+      return;
+    }
+  }
+
+  if (entry.originalPath && state.canServerTools) {
+    await loadLocalFileFromServer(entry.originalPath);
+  } else if (entry.memoryDataUrl) {
+    await applyCanvasBitmap({
+      dataUrl: entry.memoryDataUrl,
+      name: entry.imageName,
+      originalPath: entry.originalPath,
+      imageKey: entry.key,
+    });
+  }
+}
+
+async function toggleWorkspaceEntryInBatch(wsEntry: WorkspaceFileEntry): Promise<void> {
+  const norm = wsEntry.path.toLowerCase();
+  const existingIdx = state.batchItems.findIndex(
+    (b) =>
+      (b.kind === 'image' && b.originalPath.toLowerCase() === norm) ||
+      (b.kind === 'pdf-page' && b.sourcePdfPath.toLowerCase() === norm && (b.pdfPage || 1) === 1),
+  );
+  if (existingIdx !== -1) {
+    state.batchItems.splice(existingIdx, 1);
+    if (state.batchItems.length === 0) state.batchOpen = false;
+    renderBatchBar();
+    updateWorkspaceBatchBadges();
+    syncCapabilityButtons();
+    return;
+  }
+
+  // If currently open on canvas, sync directly
+  const currentPath = (state.pdfDoc ? state.pdfSourcePath : state.originalPath).toLowerCase();
+  if (state.img && currentPath === norm && (!state.pdfDoc || state.pdfPage === 1)) {
+    syncCurrentItemToBatch({ forceAdd: true });
+    state.batchOpen = true;
+    renderBatchBar();
+    updateWorkspaceBatchBadges();
+    syncCapabilityButtons();
+    showToast(t().toastBatchAdded(wsEntry.name));
+    return;
+  }
+
+  let draft: DraftState | null = null;
+  let imageKey = `ws_${norm}`;
+  if (state.canServerTools) {
+    try {
+      const res = await callServer<{ ok: boolean; imageKey: string; draft: DraftState | null }>(
+        'app_load_draft',
+        wsEntry.kind === 'pdf'
+          ? { sourcePath: wsEntry.path, pdfPage: 1 }
+          : { sourcePath: wsEntry.path },
+      );
+      if (res?.imageKey) imageKey = res.imageKey;
+      if (res?.draft) draft = res.draft;
+    } catch {
+      // ignore
+    }
+  }
+
+  const prevCount = state.batchItems.length;
+  state.batchItems.push({
+    key: imageKey,
+    kind: wsEntry.kind === 'pdf' ? 'pdf-page' : 'image',
+    imageName: wsEntry.name,
+    originalPath: wsEntry.kind === 'pdf' ? '' : wsEntry.path,
+    sourcePdfPath: wsEntry.kind === 'pdf' ? wsEntry.path : '',
+    pdfPage: wsEntry.kind === 'pdf' ? 1 : undefined,
+    pdfTotalPages: draft?.pdfTotalPages,
+    width: draft?.width || 0,
+    height: draft?.height || 0,
+    annotations: draft?.annotations ? cloneAnnotations(draft.annotations) : [],
+    itemNote: draft?.summaryNote || '',
+    thumbDataUrl: thumbCache.get(norm) || '',
+    checked: true,
+  });
+
+  if (prevCount < 2 && state.batchItems.length >= 2 && !state.batchSummaryNote && state.summaryNote.trim()) {
+    state.batchSummaryNote = state.summaryNote.trim();
+  }
+  state.batchOpen = true;
+  renderBatchBar();
+  updateWorkspaceBatchBadges();
+  syncCapabilityButtons();
+  showToast(t().toastBatchAdded(wsEntry.name));
+}
+
+async function loadMultipleLocalPaths(paths: string[]): Promise<void> {
+  const valid = paths.filter((p) => Boolean(p.trim()));
+  if (valid.length === 0) return;
+  if (valid.length === 1) {
+    await loadLocalFileFromServer(valid[0]);
+    return;
+  }
+
+  syncCurrentItemToBatch({ silent: true });
+  await loadLocalFileFromServer(valid[0]);
+  syncCurrentItemToBatch({ forceAdd: true, silent: true });
+
+  for (let i = 1; i < valid.length; i++) {
+    const p = valid[i];
+    const kind = detectKindFromName(p) || 'image';
+    const name = p.split(/[\\/]/).pop() || `file_${i + 1}`;
+    const already = findMatchingBatchEntry({
+      originalPath: kind === 'image' ? p : undefined,
+      sourcePdfPath: kind === 'pdf' ? p : undefined,
+      pdfPage: kind === 'pdf' ? 1 : undefined,
+    });
+    if (already) continue;
+
+    let draft: DraftState | null = null;
+    let imageKey = `queued_${Date.now()}_${i}`;
+    if (state.canServerTools) {
+      try {
+        const res = await callServer<{ ok: boolean; imageKey: string; draft: DraftState | null }>(
+          'app_load_draft',
+          kind === 'pdf' ? { sourcePath: p, pdfPage: 1 } : { sourcePath: p },
+        );
+        if (res?.imageKey) imageKey = res.imageKey;
+        if (res?.draft) draft = res.draft;
+      } catch {
+        // ignore
+      }
+    }
+
+    state.batchItems.push({
+      key: imageKey,
+      kind: kind === 'pdf' ? 'pdf-page' : 'image',
+      imageName: name,
+      originalPath: kind === 'pdf' ? '' : p,
+      sourcePdfPath: kind === 'pdf' ? p : '',
+      pdfPage: kind === 'pdf' ? 1 : undefined,
+      pdfTotalPages: draft?.pdfTotalPages,
+      width: draft?.width || 0,
+      height: draft?.height || 0,
+      annotations: draft?.annotations ? cloneAnnotations(draft.annotations) : [],
+      itemNote: draft?.summaryNote || '',
+      thumbDataUrl: thumbCache.get(p.toLowerCase()) || '',
+      checked: true,
+    });
+  }
+
+  state.batchOpen = true;
+  renderBatchBar();
+  updateWorkspaceBatchBadges();
+  syncCapabilityButtons();
+  showToast(t().toastBatchQueued(valid.length), 3600);
+}
+
+async function loadMultipleBrowserFiles(files: File[]): Promise<void> {
+  const supported = files.filter((f) => {
+    const isPdf = f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
+    const isImg = f.type.startsWith('image/') || detectKindFromName(f.name) === 'image';
+    return isPdf || isImg;
+  });
+  if (supported.length === 0) {
+    showToast(t().toastUnsupported, 3500);
+    return;
+  }
+  if (supported.length === 1) {
+    await loadBrowserFile(supported[0]);
+    return;
+  }
+
+  syncCurrentItemToBatch({ silent: true });
+  await loadBrowserFile(supported[0]);
+  syncCurrentItemToBatch({ forceAdd: true, silent: true });
+
+  for (let i = 1; i < supported.length; i++) {
+    const file = supported[i];
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      if (isPdf) {
+        let sourcePath = '';
+        let baseKey = `upload_pdf_${Date.now()}_${i}`;
+        if (state.canServerTools && bytes.byteLength <= 120 * 1024 * 1024) {
+          const base64Pdf = uint8ArrayToBase64(bytes);
+          const uploadArgs: Record<string, unknown> = {
+            imageName: file.name || `document_${i + 1}.pdf`,
+            mimeHint: 'application/pdf',
+          };
+          if (base64Pdf.length > INLINE_PAYLOAD_MAX_CHARS) {
+            uploadArgs.blobId = await stageBlobToServer(base64Pdf);
+          } else {
+            uploadArgs.dataUrl = base64Pdf;
+          }
+          const saved = await callServer<{ ok: boolean; originalPath: string; imageKey: string }>(
+            'app_save_upload',
+            uploadArgs,
+          );
+          if (saved?.ok) {
+            sourcePath = saved.originalPath;
+            baseKey = saved.imageKey;
+          }
+        }
+        state.batchItems.push({
+          key: `${baseKey}_p1`,
+          kind: 'pdf-page',
+          imageName: file.name || `document_${i + 1}.pdf`,
+          originalPath: '',
+          sourcePdfPath: sourcePath,
+          pdfPage: 1,
+          width: 0,
+          height: 0,
+          annotations: [],
+          itemNote: '',
+          thumbDataUrl: '',
+          checked: true,
+        });
+      } else {
+        const extMatch = /\.([a-z0-9]+)$/i.exec(file.name || '');
+        const ext = extMatch ? `.${extMatch[1].toLowerCase()}` : '';
+        const mimeMap: Record<string, string> = {
+          '.png': 'image/png',
+          '.jpg': 'image/jpeg',
+          '.jpeg': 'image/jpeg',
+          '.webp': 'image/webp',
+          '.gif': 'image/gif',
+          '.bmp': 'image/bmp',
+        };
+        const mime =
+          file.type && file.type.startsWith('image/')
+            ? file.type
+            : mimeMap[ext] || 'image/png';
+        const dataUrl = `data:${mime};base64,${uint8ArrayToBase64(bytes)}`;
+        const fileName = file.name || `image_${i + 1}.png`;
+        let originalPath = '';
+        let imageKey = `upload_${Date.now()}_${i}`;
+        if (state.canServerTools) {
+          const uploadArgs: Record<string, unknown> = { imageName: fileName };
+          if (dataUrl.length > INLINE_PAYLOAD_MAX_CHARS) {
+            uploadArgs.blobId = await stageBlobToServer(dataUrl);
+          } else {
+            uploadArgs.dataUrl = dataUrl;
+          }
+          const saved = await callServer<{ ok: boolean; originalPath: string; imageKey: string }>(
+            'app_save_upload',
+            uploadArgs,
+          );
+          if (saved?.ok) {
+            originalPath = saved.originalPath;
+            imageKey = saved.imageKey;
+          }
+        }
+        let thumbDataUrl = '';
+        let width = 0;
+        let height = 0;
+        try {
+          const im = await decodeDataUrlToImage(dataUrl);
+          width = im.naturalWidth;
+          height = im.naturalHeight;
+          thumbDataUrl = downscaleToThumb(im);
+        } catch {
+          // ignore thumb decode error
+        }
+        state.batchItems.push({
+          key: imageKey,
+          kind: 'image',
+          imageName: fileName,
+          originalPath,
+          sourcePdfPath: '',
+          width,
+          height,
+          annotations: [],
+          itemNote: '',
+          thumbDataUrl,
+          checked: true,
+          memoryDataUrl: originalPath ? undefined : dataUrl,
+        });
+      }
+    } catch (err) {
+      console.warn('[image-annotator] batch file enqueue failed:', file.name, err);
+    }
+  }
+
+  state.batchOpen = true;
+  renderBatchBar();
+  updateWorkspaceBatchBadges();
+  syncCapabilityButtons();
+  showToast(t().toastBatchQueued(supported.length), 3600);
+}
+
+function renderBatchBar(): void {
+  const total = state.batchItems.length;
+  const checked = getCheckedBatchItems();
+  const totalMarks = checked.reduce((sum, item) => sum + item.annotations.length, 0);
+
+  btnBatchLbl.textContent = total > 0 ? t().batchBtnCount(total) : t().batchBtn;
+  btnBatch.classList.toggle('active', state.batchOpen || total >= 2);
+
+  batchBar.hidden = !state.batchOpen;
+  if (batchBar.hidden) return;
+
+  batchCountLabel.textContent = t().batchHeader(checked.length, total, totalMarks);
+
+  const currentInBatch =
+    Boolean(state.img) &&
+    Boolean(
+      findMatchingBatchEntry({
+        key: state.imageKey,
+        originalPath: state.pdfDoc ? undefined : state.originalPath || undefined,
+        sourcePdfPath: state.pdfDoc ? state.pdfSourcePath || undefined : undefined,
+        pdfPage: state.pdfDoc ? state.pdfPage : undefined,
+      }),
+    );
+  btnBatchAddCurrent.hidden = !state.img || currentInBatch;
+  btnBatchClear.disabled = total === 0;
+
+  batchList.innerHTML = '';
+  if (total === 0) {
+    const hint = document.createElement('div');
+    hint.className = 'empty-hint';
+    hint.style.padding = '6px 4px';
+    hint.textContent = t().batchEmptyHint;
+    batchList.appendChild(hint);
+    return;
+  }
+
+  for (const item of state.batchItems) {
+    const card = document.createElement('div');
+    card.className = 'batch-card';
+    if (item.key === state.imageKey) card.classList.add('active');
+    if (!item.checked) card.classList.add('unchecked');
+    card.title = `${item.imageName}${item.pdfPage ? ` (P${item.pdfPage})` : ''}`;
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'batch-card-check';
+    cb.checked = item.checked;
+    cb.addEventListener('click', (e) => e.stopPropagation());
+    cb.addEventListener('change', () => {
+      item.checked = cb.checked;
+      renderBatchBar();
+      syncCapabilityButtons();
+    });
+
+    const thumb = document.createElement('div');
+    thumb.className = item.kind === 'pdf-page' && !item.thumbDataUrl ? 'batch-card-thumb is-pdf' : 'batch-card-thumb';
+    const cachedThumb =
+      item.thumbDataUrl ||
+      (item.originalPath ? thumbCache.get(item.originalPath.toLowerCase()) : '') ||
+      '';
+    if (cachedThumb) {
+      const imgEl = document.createElement('img');
+      imgEl.src = cachedThumb;
+      imgEl.alt = '';
+      thumb.appendChild(imgEl);
+    } else if (item.kind === 'pdf-page') {
+      thumb.textContent = `P${item.pdfPage || 1}`;
+    } else {
+      thumb.textContent = '🖼️';
+    }
+
+    const info = document.createElement('div');
+    info.className = 'batch-card-info';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'batch-card-name';
+    nameEl.textContent = item.imageName;
+
+    const subEl = document.createElement('div');
+    subEl.className = 'batch-card-sub';
+    if (item.kind === 'pdf-page' && item.pdfPage) {
+      const pageTag = document.createElement('span');
+      pageTag.textContent = `P${item.pdfPage}`;
+      subEl.appendChild(pageTag);
+    }
+    const badge = document.createElement('span');
+    badge.className =
+      item.annotations.length > 0 ? 'batch-card-badge' : 'batch-card-badge empty';
+    badge.textContent = t().batchCardMarks(item.annotations.length);
+    subEl.appendChild(badge);
+
+    info.appendChild(nameEl);
+    info.appendChild(subEl);
+
+    const rmBtn = document.createElement('button');
+    rmBtn.className = 'batch-card-rm';
+    rmBtn.title = t().batchRemoveTitle;
+    rmBtn.textContent = '×';
+    rmBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      removeBatchEntry(item.key);
+    });
+
+    card.appendChild(cb);
+    card.appendChild(thumb);
+    card.appendChild(info);
+    card.appendChild(rmBtn);
+
+    card.addEventListener('click', () => {
+      void switchToBatchEntry(item);
+    });
+
+    batchList.appendChild(card);
+  }
+}
+
+function updateWorkspaceBatchBadges(): void {
+  const byPath = new Map<string, { inBatch: boolean; marks: number }>();
+  for (const item of state.batchItems) {
+    const p = (item.kind === 'pdf-page' ? item.sourcePdfPath : item.originalPath).toLowerCase();
+    if (!p) continue;
+    const prev = byPath.get(p) || { inBatch: true, marks: 0 };
+    prev.marks += item.annotations.length;
+    byPath.set(p, prev);
+  }
+
+  workspaceList.querySelectorAll<HTMLElement>('.ws-item[data-ws-key]').forEach((row) => {
+    const key = row.dataset.wsKey || '';
+    const info = byPath.get(key);
+    const badge = row.querySelector<HTMLElement>('.ws-mark-badge');
+    const btn = row.querySelector<HTMLButtonElement>('.ws-batch-btn');
+    if (badge) {
+      if (info && info.marks > 0) {
+        badge.hidden = false;
+        badge.textContent = String(info.marks);
+      } else {
+        badge.hidden = true;
+      }
+    }
+    if (btn) {
+      btn.classList.toggle('in-batch', Boolean(info));
+      btn.textContent = info ? '✓' : '+';
+      btn.title = info ? t().wsInBatchTitle : t().wsAddBatchTitle;
+    }
+  });
+}
+
+function decodeDataUrlToImage(dataUrl: string): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('无法解码图片'));
+    img.src = dataUrl;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -602,17 +1295,26 @@ async function applyCanvasBitmap(params: {
   imageKey: string;
   draft?: DraftState | null;
   keepPdfState?: boolean;
+  pdfPage?: number;
   preserveSummary?: boolean;
 }): Promise<void> {
+  // Sync outgoing item into batch queue BEFORE switching state.pdfPage / state.imageKey
+  syncCurrentItemToBatch({ silent: true });
+
   if (!params.keepPdfState) {
     await releaseActivePdf();
+  } else if (params.pdfPage != null) {
+    state.pdfPage = params.pdfPage;
   }
 
-  const img = new Image();
-  await new Promise<void>((resolve, reject) => {
-    img.onload = () => resolve();
-    img.onerror = () => reject(new Error('无法解码图片'));
-    img.src = params.dataUrl;
+  const img = await decodeDataUrlToImage(params.dataUrl);
+
+  const isPdf = Boolean(state.pdfDoc);
+  const existingBatch = findMatchingBatchEntry({
+    key: params.imageKey,
+    originalPath: isPdf ? undefined : params.originalPath || undefined,
+    sourcePdfPath: isPdf ? state.pdfSourcePath || undefined : undefined,
+    pdfPage: isPdf ? state.pdfPage : undefined,
   });
 
   state.img = img;
@@ -620,15 +1322,25 @@ async function applyCanvasBitmap(params: {
   state.originalPath = params.originalPath || '';
   state.originalDataUrl = params.dataUrl;
   state.imageKey = params.imageKey;
-  state.annotations = params.draft?.annotations ? cloneAnnotations(params.draft.annotations) : [];
+  if (existingBatch) {
+    existingBatch.key = params.imageKey;
+    existingBatch.width = img.naturalWidth;
+    existingBatch.height = img.naturalHeight;
+    if (!existingBatch.thumbDataUrl) {
+      existingBatch.thumbDataUrl = downscaleToThumb(img);
+    }
+    state.annotations = cloneAnnotations(existingBatch.annotations);
+  } else {
+    state.annotations = params.draft?.annotations ? cloneAnnotations(params.draft.annotations) : [];
+  }
   renumberAnnotations();
   state.selectedId = null;
   state.undoStack = [];
   state.redoStack = [];
 
   if (!params.preserveSummary) {
-    state.summaryNote = params.draft?.summaryNote || '';
-    summaryInput.value = state.summaryNote;
+    state.summaryNote = existingBatch?.itemNote || params.draft?.summaryNote || '';
+    summaryInput.value = isBatchMode() ? state.batchSummaryNote : state.summaryNote;
   }
 
   dropzone.hidden = true;
@@ -642,6 +1354,9 @@ async function applyCanvasBitmap(params: {
   state.fitMode = true;
   resizeCanvasToWrap();
   fitImageToViewport();
+  syncCurrentItemToBatch({ silent: true });
+  renderBatchBar();
+  updateWorkspaceBatchBadges();
   syncUi();
   renderPdfBar();
   renderCanvas();
@@ -695,7 +1410,6 @@ async function renderCurrentPdfPage(pageNum: number, initialDraft?: DraftState |
 
   try {
     const rendered = await renderPdfPageToDataUrl(state.pdfDoc, target, state.pdfHighDpi);
-    state.pdfPage = target;
 
     const pageKey = `${state.pdfBaseKey}_p${target}`;
     let draftToUse: DraftState | null = initialDraft ?? null;
@@ -738,12 +1452,13 @@ async function renderCurrentPdfPage(pageNum: number, initialDraft?: DraftState |
       imageKey: pageKey,
       draft: draftToUse,
       keepPdfState: true,
+      pdfPage: target,
     });
 
-    if (draftToUse && draftToUse.annotations.length > 0) {
+    if (state.annotations.length > 0) {
       state.pdfPageMemory.set(target, {
-        annotations: cloneAnnotations(draftToUse.annotations),
-        summaryNote: draftToUse.summaryNote || '',
+        annotations: cloneAnnotations(state.annotations),
+        summaryNote: state.summaryNote,
       });
       renderPdfBar();
     }
@@ -943,17 +1658,23 @@ async function loadBrowserFile(file: File): Promise<void> {
       let sourcePath = '';
       let baseKey = `upload_pdf_${Date.now()}`;
 
-      if (state.canServerTools && bytes.byteLength <= 15 * 1024 * 1024) {
+      if (state.canServerTools && bytes.byteLength <= 120 * 1024 * 1024) {
         try {
+          const base64Pdf = uint8ArrayToBase64(bytes);
+          const uploadArgs: Record<string, unknown> = {
+            imageName: file.name || 'document.pdf',
+            mimeHint: 'application/pdf',
+          };
+          if (base64Pdf.length > INLINE_PAYLOAD_MAX_CHARS) {
+            uploadArgs.blobId = await stageBlobToServer(base64Pdf);
+          } else {
+            uploadArgs.dataUrl = base64Pdf;
+          }
           const saved = await callServer<{
             ok: boolean;
             originalPath: string;
             imageKey: string;
-          }>('app_save_upload', {
-            imageName: file.name || 'document.pdf',
-            dataUrl: uint8ArrayToBase64(bytes),
-            mimeHint: 'application/pdf',
-          });
+          }>('app_save_upload', uploadArgs);
           if (saved?.ok) {
             sourcePath = saved.originalPath;
             baseKey = saved.imageKey;
@@ -1003,11 +1724,17 @@ async function loadBrowserFile(file: File): Promise<void> {
   let imageKey = `upload_${Date.now()}`;
   if (state.canServerTools) {
     try {
+      const uploadArgs: Record<string, unknown> = { imageName: fileName };
+      if (dataUrl.length > INLINE_PAYLOAD_MAX_CHARS) {
+        uploadArgs.blobId = await stageBlobToServer(dataUrl);
+      } else {
+        uploadArgs.dataUrl = dataUrl;
+      }
       const saved = await callServer<{
         ok: boolean;
         originalPath: string;
         imageKey: string;
-      }>('app_save_upload', { imageName: fileName, dataUrl });
+      }>('app_save_upload', uploadArgs);
       if (saved?.ok) {
         originalPath = saved.originalPath;
         imageKey = saved.imageKey;
@@ -1073,6 +1800,15 @@ function captureThumbFromImage(filePath: string, img: HTMLImageElement): void {
       imgEl.alt = '';
       el.appendChild(imgEl);
     }
+    let batchUpdated = false;
+    for (const item of state.batchItems) {
+      const p = (item.kind === 'pdf-page' ? item.sourcePdfPath : item.originalPath).toLowerCase();
+      if (p === key && !item.thumbDataUrl) {
+        item.thumbDataUrl = thumb;
+        batchUpdated = true;
+      }
+    }
+    if (batchUpdated) renderBatchBar();
   } catch {
     // ignore
   }
@@ -1177,6 +1913,7 @@ function renderWorkspaceList(): void {
     itemEl.draggable = false;
     itemEl.tabIndex = 0;
     const key = entry.path.toLowerCase();
+    itemEl.dataset.wsKey = key;
     if (activePath && activePath === key) {
       itemEl.classList.add('active');
     }
@@ -1217,8 +1954,31 @@ function renderWorkspaceList(): void {
 
     metaEl.appendChild(nameEl);
     metaEl.appendChild(subEl);
+
+    const actionsEl = document.createElement('div');
+    actionsEl.className = 'ws-actions';
+
+    const markBadge = document.createElement('span');
+    markBadge.className = 'ws-mark-badge';
+    markBadge.hidden = true;
+
+    const batchBtn = document.createElement('button');
+    batchBtn.type = 'button';
+    batchBtn.className = 'ws-batch-btn';
+    batchBtn.textContent = '+';
+    batchBtn.title = t().wsAddBatchTitle;
+    batchBtn.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    batchBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      void toggleWorkspaceEntryInBatch(entry);
+    });
+
+    actionsEl.appendChild(markBadge);
+    actionsEl.appendChild(batchBtn);
+
     itemEl.appendChild(thumbEl);
     itemEl.appendChild(metaEl);
+    itemEl.appendChild(actionsEl);
 
     // Custom pointer-event drag from workspace drawer -> right annotation stage
     // (100% reliable in Electron/Chromium without HTML5 drag quirks)
@@ -1306,6 +2066,7 @@ function renderWorkspaceList(): void {
     });
     workspaceList.appendChild(itemEl);
   }
+  updateWorkspaceBatchBadges();
 }
 
 // ---------------------------------------------------------------------------
@@ -1705,8 +2466,9 @@ function renderAnnotationStrip(): void {
     numEl.textContent = String(item.num);
 
     const textEl = document.createElement('span');
+    textEl.className = 'ann-chip-text';
     const desc = item.text.trim() || t().typeShort[item.type];
-    textEl.textContent = desc.length > 18 ? `${desc.slice(0, 17)}…` : desc;
+    textEl.textContent = desc.length > 36 ? `${desc.slice(0, 35)}…` : desc;
 
     const delBtn = document.createElement('button');
     delBtn.className = 'ann-chip-del';
@@ -1777,30 +2539,322 @@ async function performExport(): Promise<{
   const isPdf = Boolean(state.pdfDoc);
   let serverResult: ExportResultPayload | null = null;
   if (state.canServerTools) {
-    serverResult = await callServer<ExportResultPayload>('app_export_annotation', {
+    const rawOriginalDataUrl = isPdf || !state.originalPath ? state.originalDataUrl : undefined;
+    const totalPayloadChars =
+      (rawOriginalDataUrl?.length ?? 0) + annotatedDataUrl.length + (maskDataUrl?.length ?? 0);
+    const shouldStage = totalPayloadChars > INLINE_PAYLOAD_MAX_CHARS;
+
+    const exportArgs: Record<string, unknown> = {
       imageName: state.imageName,
       originalPath: isPdf ? undefined : state.originalPath || undefined,
-      originalDataUrl: isPdf || !state.originalPath ? state.originalDataUrl : undefined,
       sourcePdfPath: isPdf ? state.pdfSourcePath || undefined : undefined,
       pdfPage: isPdf ? state.pdfPage : undefined,
       pdfTotalPages: isPdf ? state.pdfTotalPages : undefined,
-      annotatedDataUrl,
-      maskDataUrl,
       width: state.img.naturalWidth,
       height: state.img.naturalHeight,
       annotations: summaries,
       summaryNote: state.summaryNote.trim() || undefined,
-    });
+    };
+
+    if (rawOriginalDataUrl) {
+      if (shouldStage && rawOriginalDataUrl.length > SINGLE_BLOB_STAGE_THRESHOLD) {
+        exportArgs.originalBlobId = await stageBlobToServer(rawOriginalDataUrl);
+      } else {
+        exportArgs.originalDataUrl = rawOriginalDataUrl;
+      }
+    }
+
+    if (shouldStage && annotatedDataUrl.length > SINGLE_BLOB_STAGE_THRESHOLD) {
+      exportArgs.annotatedBlobId = await stageBlobToServer(annotatedDataUrl);
+    } else {
+      exportArgs.annotatedDataUrl = annotatedDataUrl;
+    }
+
+    if (maskDataUrl) {
+      if (shouldStage && maskDataUrl.length > SINGLE_BLOB_STAGE_THRESHOLD) {
+        exportArgs.maskBlobId = await stageBlobToServer(maskDataUrl);
+      } else {
+        exportArgs.maskDataUrl = maskDataUrl;
+      }
+    }
+
+    serverResult = await callServer<ExportResultPayload>('app_export_annotation', exportArgs);
   }
 
   return { annotatedDataUrl, maskDataUrl, serverResult };
 }
 
+async function resolveBatchEntryBitmap(
+  entry: BatchEntry,
+  tempPdfDocs: Map<string, PdfDocumentHandle>,
+): Promise<{ img: HTMLImageElement; originalDataUrl: string; width: number; height: number }> {
+  // 1. Currently displayed on canvas
+  if (entry.key === state.imageKey && state.img) {
+    return {
+      img: state.img,
+      originalDataUrl: state.originalDataUrl,
+      width: state.img.naturalWidth,
+      height: state.img.naturalHeight,
+    };
+  }
+
+  // 2. Another page of currently open PDF
+  const isSameOpenPdf =
+    entry.kind === 'pdf-page' &&
+    Boolean(state.pdfDoc) &&
+    ((Boolean(entry.sourcePdfPath) &&
+      entry.sourcePdfPath.toLowerCase() === state.pdfSourcePath.toLowerCase()) ||
+      (!entry.sourcePdfPath &&
+        Boolean(state.pdfBaseKey) &&
+        entry.key.startsWith(`${state.pdfBaseKey}_p`)));
+  if (isSameOpenPdf && state.pdfDoc) {
+    const rendered = await renderPdfPageToDataUrl(
+      state.pdfDoc,
+      entry.pdfPage || 1,
+      Boolean(entry.pdfHighDpi),
+    );
+    const img = await decodeDataUrlToImage(rendered.dataUrl);
+    return { img, originalDataUrl: rendered.dataUrl, width: rendered.width, height: rendered.height };
+  }
+
+  // 3. Page of a different local PDF (opened once per PDF path during batch export)
+  if (entry.kind === 'pdf-page' && entry.sourcePdfPath && state.canServerTools) {
+    const pdfKey = entry.sourcePdfPath.toLowerCase();
+    let doc = tempPdfDocs.get(pdfKey);
+    if (!doc) {
+      const loaded = await callServer<{
+        ok: boolean;
+        path: string;
+        name: string;
+        chunked: boolean;
+        base64?: string;
+        chunkSize?: number;
+        totalChunks?: number;
+      }>('app_load_file', {
+        filePath: entry.sourcePdfPath,
+        workspaceDir: state.workspaceDir || undefined,
+      });
+      if (!loaded?.ok) throw new Error(`无法读取 PDF: ${entry.imageName}`);
+      const bytes =
+        loaded.chunked && loaded.totalChunks && loaded.chunkSize
+          ? await readChunkedBytesFromServer(loaded.path, loaded.totalChunks, loaded.chunkSize, loaded.name)
+          : base64ToUint8Array(loaded.base64 || '');
+      doc = await openPdfDocument(bytes, fetchPdfAssetFromServer);
+      tempPdfDocs.set(pdfKey, doc);
+    }
+    if (!entry.pdfTotalPages) entry.pdfTotalPages = doc.numPages;
+    const rendered = await renderPdfPageToDataUrl(
+      doc,
+      entry.pdfPage || 1,
+      Boolean(entry.pdfHighDpi),
+    );
+    const img = await decodeDataUrlToImage(rendered.dataUrl);
+    return { img, originalDataUrl: rendered.dataUrl, width: rendered.width, height: rendered.height };
+  }
+
+  // 4. Local image file on server
+  if (entry.kind === 'image' && entry.originalPath && state.canServerTools) {
+    const loaded = await callServer<{
+      ok: boolean;
+      path: string;
+      name: string;
+      mime: string;
+      chunked: boolean;
+      dataUrl?: string;
+      chunkSize?: number;
+      totalChunks?: number;
+    }>('app_load_file', {
+      filePath: entry.originalPath,
+      workspaceDir: state.workspaceDir || undefined,
+    });
+    if (!loaded?.ok) throw new Error(`无法读取图片: ${entry.imageName}`);
+    let dataUrl = loaded.dataUrl || '';
+    if (loaded.chunked && loaded.totalChunks && loaded.chunkSize) {
+      const bytes = await readChunkedBytesFromServer(
+        loaded.path,
+        loaded.totalChunks,
+        loaded.chunkSize,
+        loaded.name,
+      );
+      dataUrl = `data:${loaded.mime};base64,${uint8ArrayToBase64(bytes)}`;
+    }
+    const img = await decodeDataUrlToImage(dataUrl);
+    return { img, originalDataUrl: dataUrl, width: img.naturalWidth, height: img.naturalHeight };
+  }
+
+  // 5. In-memory fallback (standalone browser mode)
+  if (entry.memoryDataUrl) {
+    const img = await decodeDataUrlToImage(entry.memoryDataUrl);
+    return {
+      img,
+      originalDataUrl: entry.memoryDataUrl,
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+    };
+  }
+
+  throw new Error(`找不到源文件数据: ${entry.imageName}`);
+}
+
+async function performBatchExport(): Promise<{
+  batchResult: BatchExportResultPayload | null;
+  renderedDownloads: Array<{ filename: string; dataUrl: string }>;
+}> {
+  syncCurrentItemToBatch({ silent: true });
+  const selected = getCheckedBatchItems();
+  if (selected.length === 0) throw new Error('打包清单中未勾选任何图片');
+
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const batchId =
+    `batch_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_` +
+    `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}_` +
+    `${Math.random().toString(36).slice(2, 6)}`;
+
+  const tempPdfDocs = new Map<string, PdfDocumentHandle>();
+  const exportedItems: BatchItemExportSummary[] = [];
+  const renderedDownloads: Array<{ filename: string; dataUrl: string }> = [];
+
+  try {
+    for (let i = 0; i < selected.length; i++) {
+      const entry = selected[i];
+      setLoading(t().exportingBatchItem(i + 1, selected.length, entry.imageName));
+
+      const bmp = await resolveBatchEntryBitmap(entry, tempPdfDocs);
+      const annotatedDataUrl = renderExportPng(bmp.img, entry.annotations, state.showBadges);
+      const maskDataUrl = renderMaskPng(bmp.width, bmp.height, entry.annotations);
+      const summaries = summarizeAnnotations(entry.annotations, bmp.width, bmp.height);
+
+      const base = entry.imageName.replace(/\.[^.]+$/, '') || `image_${i + 1}`;
+      const pageSuffix = entry.pdfPage ? `_p${entry.pdfPage}` : '';
+      renderedDownloads.push({
+        filename: `${String(i + 1).padStart(2, '0')}_${base}${pageSuffix}_annotated.png`,
+        dataUrl: annotatedDataUrl,
+      });
+
+      if (state.canServerTools) {
+        const isPdf = entry.kind === 'pdf-page';
+        const rawOriginalDataUrl =
+          isPdf || !entry.originalPath ? bmp.originalDataUrl : undefined;
+        const totalPayloadChars =
+          (rawOriginalDataUrl?.length ?? 0) +
+          annotatedDataUrl.length +
+          (maskDataUrl?.length ?? 0);
+        const shouldStage = totalPayloadChars > INLINE_PAYLOAD_MAX_CHARS;
+
+        const exportArgs: Record<string, unknown> = {
+          imageName: entry.imageName,
+          originalPath: isPdf ? undefined : entry.originalPath || undefined,
+          sourcePdfPath: isPdf ? entry.sourcePdfPath || undefined : undefined,
+          pdfPage: isPdf ? entry.pdfPage || 1 : undefined,
+          pdfTotalPages: isPdf ? entry.pdfTotalPages : undefined,
+          width: bmp.width,
+          height: bmp.height,
+          annotations: summaries,
+          summaryNote: entry.itemNote.trim() || undefined,
+          batchId,
+          batchIndex: i + 1,
+        };
+
+        if (rawOriginalDataUrl) {
+          if (shouldStage && rawOriginalDataUrl.length > SINGLE_BLOB_STAGE_THRESHOLD) {
+            exportArgs.originalBlobId = await stageBlobToServer(rawOriginalDataUrl);
+          } else {
+            exportArgs.originalDataUrl = rawOriginalDataUrl;
+          }
+        }
+        if (shouldStage && annotatedDataUrl.length > SINGLE_BLOB_STAGE_THRESHOLD) {
+          exportArgs.annotatedBlobId = await stageBlobToServer(annotatedDataUrl);
+        } else {
+          exportArgs.annotatedDataUrl = annotatedDataUrl;
+        }
+        if (maskDataUrl) {
+          if (shouldStage && maskDataUrl.length > SINGLE_BLOB_STAGE_THRESHOLD) {
+            exportArgs.maskBlobId = await stageBlobToServer(maskDataUrl);
+          } else {
+            exportArgs.maskDataUrl = maskDataUrl;
+          }
+        }
+
+        const itemRes = await callServer<ExportResultPayload>('app_export_annotation', exportArgs);
+        if (!itemRes) throw new Error(`导出第 ${i + 1} 项失败`);
+
+        exportedItems.push({
+          index: i + 1,
+          imageName: entry.imageName,
+          width: bmp.width,
+          height: bmp.height,
+          originalPath: itemRes.originalPath,
+          sourcePdfPath: itemRes.sourcePdfPath,
+          pdfPage: itemRes.pdfPage,
+          pdfTotalPages: itemRes.pdfTotalPages,
+          annotatedPath: itemRes.annotatedPath,
+          maskPath: itemRes.maskPath,
+          itemNote: entry.itemNote.trim() || undefined,
+          annotations: summaries,
+        });
+      }
+    }
+
+    let batchResult: BatchExportResultPayload | null = null;
+    if (state.canServerTools && exportedItems.length > 0) {
+      const globalNote = (state.batchSummaryNote || summaryInput.value).trim();
+      batchResult = await callServer<BatchExportResultPayload>('app_finalize_batch', {
+        batchId,
+        globalSummaryNote: globalNote || undefined,
+        items: exportedItems,
+      });
+    }
+
+    return { batchResult, renderedDownloads };
+  } finally {
+    setLoading(null);
+    for (const doc of tempPdfDocs.values()) {
+      try {
+        await doc.destroy();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 btnAttach.addEventListener('click', async () => {
-  if (!state.img || !state.canUpdateContext || state.busy) return;
+  if (!state.canUpdateContext || state.busy) return;
+  const batchMode = isBatchMode();
+  if (!batchMode && !state.img) return;
   state.busy = true;
   syncCapabilityButtons();
   try {
+    if (batchMode) {
+      const { batchResult } = await performBatchExport();
+      if (!batchResult) throw new Error('服务端批量导出失败');
+
+      const descPreview = batchResult.items
+        .slice(0, 3)
+        .map((it) => `${it.imageName}${it.pdfPage ? ` P${it.pdfPage}` : ''}(${it.annotations.length})`)
+        .join(' · ');
+
+      await app.updateModelContext({
+        content: [
+          {
+            type: 'text',
+            text: batchResult.markdownSummary,
+            _meta: {
+              'com.google.antigravity/ui': {
+                label: batchResult.label,
+                description: descPreview,
+              },
+            },
+          } as { type: 'text'; text: string },
+        ],
+      });
+
+      state.contextAttached = true;
+      showToast(t().toastBatchAttached(batchResult.itemCount), 3800);
+      return;
+    }
+
     const { serverResult } = await performExport();
     if (!serverResult) throw new Error('服务端导出失败');
 
@@ -1850,12 +2904,25 @@ btnClearAttach.addEventListener('click', async () => {
 });
 
 btnSend.addEventListener('click', async () => {
-  if (!state.img || !state.canMessage || state.busy) return;
+  if (!state.canMessage || state.busy) return;
+  const batchMode = isBatchMode();
+  if (!batchMode && !state.img) return;
   state.busy = true;
   syncCapabilityButtons();
   try {
-    const { serverResult } = await performExport();
-    if (!serverResult) throw new Error('Server export failed');
+    let markdownSummary = '';
+    let sentBatchCount = 0;
+
+    if (batchMode) {
+      const { batchResult } = await performBatchExport();
+      if (!batchResult) throw new Error('Server batch export failed');
+      markdownSummary = batchResult.markdownSummary;
+      sentBatchCount = batchResult.itemCount;
+    } else {
+      const { serverResult } = await performExport();
+      if (!serverResult) throw new Error('Server export failed');
+      markdownSummary = serverResult.markdownSummary;
+    }
 
     if (state.contextAttached && state.canUpdateContext) {
       await app.updateModelContext({ content: [] });
@@ -1864,12 +2931,12 @@ btnSend.addEventListener('click', async () => {
 
     const sendRes = await app.sendMessage({
       role: 'user',
-      content: [{ type: 'text', text: serverResult.markdownSummary }],
+      content: [{ type: 'text', text: markdownSummary }],
     });
     if (sendRes?.isError) {
       throw new Error('Host rejected message');
     }
-    showToast(t().toastSent, 3000);
+    showToast(sentBatchCount > 1 ? t().toastBatchSent(sentBatchCount) : t().toastSent, 3200);
   } catch (err) {
     showToast(t().toastSendFailed(err instanceof Error ? err.message : String(err)), 4000);
   } finally {
@@ -1879,10 +2946,33 @@ btnSend.addEventListener('click', async () => {
 });
 
 btnDownload.addEventListener('click', async () => {
-  if (!state.img || state.busy) return;
+  if (state.busy) return;
+  const batchMode = isBatchMode();
+  if (!batchMode && !state.img) return;
   state.busy = true;
   syncCapabilityButtons();
   try {
+    if (batchMode) {
+      const { batchResult, renderedDownloads } = await performBatchExport();
+      if (batchResult?.batchDir) {
+        try {
+          await navigator.clipboard.writeText(batchResult.markdownSummary);
+          showToast(t().toastBatchExportCopied(batchResult.itemCount), 3800);
+        } catch {
+          showToast(t().toastBatchExportDir(batchResult.batchDir), 3800);
+        }
+      } else {
+        for (const dl of renderedDownloads) {
+          const a = document.createElement('a');
+          a.href = dl.dataUrl;
+          a.download = dl.filename;
+          a.click();
+        }
+        showToast(t().toastDownloaded);
+      }
+      return;
+    }
+
     const { annotatedDataUrl, serverResult } = await performExport();
     const a = document.createElement('a');
     a.href = annotatedDataUrl;
@@ -1915,9 +3005,40 @@ btnDownload.addEventListener('click', async () => {
 btnPickFile.addEventListener('click', () => fileInput.click());
 btnDzPick.addEventListener('click', () => fileInput.click());
 
+btnBatch.addEventListener('click', () => {
+  if (state.batchItems.length === 0 && state.img) {
+    syncCurrentItemToBatch({ forceAdd: true, silent: true });
+    state.batchOpen = true;
+    renderBatchBar();
+    updateWorkspaceBatchBadges();
+    syncCapabilityButtons();
+    showToast(t().toastBatchAdded(state.imageName));
+  } else {
+    state.batchOpen = !state.batchOpen;
+    renderBatchBar();
+  }
+  window.setTimeout(() => {
+    if (state.fitMode) fitImageToViewport();
+    renderCanvas();
+  }, 30);
+});
+
+btnBatchAddCurrent.addEventListener('click', () => {
+  if (!state.img) return;
+  syncCurrentItemToBatch({ forceAdd: true });
+  showToast(t().toastBatchAdded(state.imageName));
+});
+
+btnBatchAddFiles.addEventListener('click', () => fileInput.click());
+btnBatchClear.addEventListener('click', clearBatchQueue);
+
 fileInput.addEventListener('change', () => {
-  const file = fileInput.files?.[0];
-  if (file) void loadBrowserFile(file);
+  const files = Array.from(fileInput.files || []);
+  if (files.length > 1) {
+    void loadMultipleBrowserFiles(files);
+  } else if (files[0]) {
+    void loadBrowserFile(files[0]);
+  }
   fileInput.value = '';
 });
 
@@ -1947,7 +3068,11 @@ btnPdfHd.addEventListener('click', async () => {
 
 btnLang.addEventListener('click', () => {
   state.langPinnedByUser = true;
-  applyUiLanguage(state.lang === 'zh' ? 'en' : 'zh');
+  const nextLang: UiLang = state.lang === 'zh' ? 'en' : 'zh';
+  applyUiLanguage(nextLang);
+  if (state.canServerTools) {
+    void callServer('app_save_settings', { lang: nextLang }).catch(() => {});
+  }
 });
 
 function toggleWorkspaceDrawer(forceOpen?: boolean): void {
@@ -2084,8 +3209,12 @@ btnNoteDel.addEventListener('click', () => {
 });
 
 summaryInput.addEventListener('input', () => {
-  state.summaryNote = summaryInput.value;
-  scheduleDraftSave();
+  if (isBatchMode()) {
+    state.batchSummaryNote = summaryInput.value;
+  } else {
+    state.summaryNote = summaryInput.value;
+    scheduleDraftSave();
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -2166,21 +3295,22 @@ document.addEventListener(
         return;
       }
 
-      // 2. Native OS / Explorer file drop (files list or DataTransferItem fallback)
-      let droppedFile: File | null = e.dataTransfer.files?.[0] || null;
-      if (!droppedFile && e.dataTransfer.items) {
+      // 2. Native OS / Explorer file drop (supports single OR multi-file drop!)
+      const droppedFiles: File[] = Array.from(e.dataTransfer.files || []);
+      if (droppedFiles.length === 0 && e.dataTransfer.items) {
         for (const item of Array.from(e.dataTransfer.items)) {
           if (item.kind === 'file') {
             const f = item.getAsFile();
-            if (f) {
-              droppedFile = f;
-              break;
-            }
+            if (f) droppedFiles.push(f);
           }
         }
       }
-      if (droppedFile) {
-        await loadBrowserFile(droppedFile);
+      if (droppedFiles.length > 1) {
+        await loadMultipleBrowserFiles(droppedFiles);
+        return;
+      }
+      if (droppedFiles.length === 1) {
+        await loadBrowserFile(droppedFiles[0]);
         return;
       }
 
@@ -2234,7 +3364,7 @@ document.addEventListener(
         );
       }
 
-      const extracted = extractPathFromDropPayloads({
+      const extractedList = extractPathsFromDropPayloads({
         uriList,
         vscodeUriList,
         resourceUrls,
@@ -2244,7 +3374,13 @@ document.addEventListener(
         extraEntries,
       });
 
-      if (extracted) {
+      if (extractedList.length > 0) {
+        const pathEntries = extractedList.filter((x) => x.kind === 'path').map((x) => x.value);
+        if (pathEntries.length > 1) {
+          await loadMultipleLocalPaths(pathEntries);
+          return;
+        }
+        const extracted = extractedList[0];
         if (extracted.kind === 'dataUrl') {
           if (extracted.value.startsWith('data:application/pdf')) {
             const b64 = extracted.value.replace(/^data:[^;]+;base64,/, '');

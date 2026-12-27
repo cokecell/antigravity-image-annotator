@@ -89,6 +89,33 @@ export interface ExportResultPayload {
   annotationCount: number;
 }
 
+export interface BatchItemExportSummary {
+  index: number;
+  imageName: string;
+  width: number;
+  height: number;
+  originalPath: string;
+  sourcePdfPath?: string;
+  pdfPage?: number;
+  pdfTotalPages?: number;
+  annotatedPath: string;
+  maskPath?: string;
+  itemNote?: string;
+  annotations: ExportAnnotationSummary[];
+}
+
+export interface BatchExportResultPayload {
+  batchId: string;
+  batchDir: string;
+  jsonPath: string;
+  markdownPath: string;
+  markdownSummary: string;
+  label: string;
+  itemCount: number;
+  totalAnnotations: number;
+  items: BatchItemExportSummary[];
+}
+
 export const SUPPORTED_IMAGE_EXTS = new Set([
   '.png',
   '.jpg',
@@ -157,6 +184,83 @@ export function normalizeDroppedPath(raw: string): string {
   }
 
   return s;
+}
+
+/**
+ * Extract all local paths or data URLs from string drag-and-drop payloads (supports multi-file drops).
+ */
+export function extractPathsFromDropPayloads(payloads: {
+  customPath?: string;
+  uriList?: string;
+  vscodeUriList?: string;
+  resourceUrls?: string;
+  codeEditors?: string;
+  plainText?: string;
+  html?: string;
+  extraEntries?: Record<string, string>;
+}): Array<{ kind: 'path' | 'dataUrl'; value: string }> {
+  const results: Array<{ kind: 'path' | 'dataUrl'; value: string }> = [];
+  const seen = new Set<string>();
+  const add = (kind: 'path' | 'dataUrl', value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const dedupeKey = `${kind}:${trimmed.toLowerCase()}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    results.push({ kind, value: trimmed });
+  };
+
+  if (payloads.customPath?.trim()) {
+    add('path', payloads.customPath);
+    return results;
+  }
+
+  for (const jsonRaw of [payloads.resourceUrls, payloads.codeEditors]) {
+    if (!jsonRaw?.trim()) continue;
+    try {
+      const parsed = JSON.parse(jsonRaw) as unknown;
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      for (const entry of list) {
+        const candidate =
+          typeof entry === 'string'
+            ? entry
+            : entry && typeof entry === 'object'
+              ? String(
+                  (entry as Record<string, unknown>).uri ??
+                    (entry as Record<string, unknown>).resource ??
+                    (entry as Record<string, unknown>).path ??
+                    '',
+                )
+              : '';
+        const norm = normalizeDroppedPath(candidate);
+        if (norm) add('path', norm);
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+  if (results.length > 0) return results;
+
+  for (const listRaw of [payloads.uriList, payloads.vscodeUriList]) {
+    if (!listRaw?.trim()) continue;
+    const lines = listRaw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'));
+    for (const line of lines) {
+      if (line.startsWith('data:image/') || line.startsWith('data:application/pdf')) {
+        add('dataUrl', line);
+      } else {
+        const norm = normalizeDroppedPath(line);
+        if (norm) add('path', norm);
+      }
+    }
+  }
+  if (results.length > 0) return results;
+
+  const single = extractPathFromDropPayloads(payloads);
+  if (single) add(single.kind, single.value);
+  return results;
 }
 
 /**

@@ -36708,6 +36708,7 @@ var StdioServerTransport = class {
 // src/server/storage.ts
 import { createHash } from "node:crypto";
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   mkdirSync,
@@ -36716,6 +36717,7 @@ import {
   readFileSync,
   readSync,
   statSync,
+  unlinkSync,
   writeFileSync
 } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
@@ -36809,6 +36811,8 @@ var TYPE_LABEL_ZH = {
 var INLINE_MAX_BYTES = 5 * 1024 * 1024;
 var CHUNK_SIZE = 2 * 1024 * 1024;
 var MAX_FILE_BYTES = 120 * 1024 * 1024;
+var MAX_STAGING_BLOB_BYTES = 200 * 1024 * 1024;
+var STAGING_TTL_MS = 6 * 60 * 60 * 1e3;
 function formatCircledNumber(num) {
   if (num >= 1 && num <= CIRCLED_NUMS.length) return CIRCLED_NUMS[num - 1];
   return `#${num}`;
@@ -36821,11 +36825,15 @@ function sanitizeSlug(name) {
   return base || "file";
 }
 function parseDataUrl(dataUrl) {
-  const match = /^data:([^;,]+);base64,(.+)$/s.exec(dataUrl);
-  if (!match) {
+  const sep = dataUrl.indexOf(";base64,");
+  if (!dataUrl.startsWith("data:") || sep < 5) {
     throw new Error("Invalid base64 data URL");
   }
-  const mime = match[1].toLowerCase();
+  const mime = dataUrl.slice(5, sep).split(";")[0].trim().toLowerCase();
+  const base64Body = dataUrl.slice(sep + 8);
+  if (!mime || !base64Body) {
+    throw new Error("Invalid base64 data URL");
+  }
   const extMap = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
@@ -36837,7 +36845,7 @@ function parseDataUrl(dataUrl) {
   return {
     mime,
     ext: extMap[mime] ?? ".png",
-    buffer: Buffer.from(match[2], "base64")
+    buffer: Buffer.from(base64Body, "base64")
   };
 }
 var AnnotatorStorage = class {
@@ -36845,6 +36853,7 @@ var AnnotatorStorage = class {
   draftsDir;
   uploadsDir;
   exportsDir;
+  stagingDir;
   settingsFile;
   pdfAssetsDir;
   constructor(dataDir, pdfAssetsDir) {
@@ -36852,38 +36861,128 @@ var AnnotatorStorage = class {
     this.draftsDir = join(this.dataDir, "drafts");
     this.uploadsDir = join(this.dataDir, "uploads");
     this.exportsDir = join(this.dataDir, "exports");
+    this.stagingDir = join(this.dataDir, ".staging");
     this.settingsFile = join(this.dataDir, "settings.json");
     this.pdfAssetsDir = resolve(pdfAssetsDir);
     this.ensureDirs();
+    this.cleanupStaleStaging();
   }
   ensureDirs() {
-    for (const dir of [this.dataDir, this.draftsDir, this.uploadsDir, this.exportsDir]) {
+    for (const dir of [
+      this.dataDir,
+      this.draftsDir,
+      this.uploadsDir,
+      this.exportsDir,
+      this.stagingDir
+    ]) {
       if (!existsSync(dir)) {
         mkdirSync(dir, { recursive: true });
       }
     }
   }
-  saveRememberedWorkspaceDir(dir) {
-    const clean = dir.trim();
-    if (!clean || !existsSync(clean)) return;
+  cleanupStaleStaging() {
     try {
-      this.ensureDirs();
-      writeFileSync(
-        this.settingsFile,
-        JSON.stringify({ lastWorkspaceDir: resolve(clean), updatedAt: (/* @__PURE__ */ new Date()).toISOString() }, null, 2),
-        "utf8"
-      );
+      const now = Date.now();
+      for (const name of readdirSync(this.stagingDir)) {
+        if (!name.endsWith(".blob")) continue;
+        const p = join(this.stagingDir, name);
+        try {
+          if (now - statSync(p).mtimeMs > STAGING_TTL_MS) {
+            unlinkSync(p);
+          }
+        } catch {
+        }
+      }
     } catch {
     }
   }
-  loadRememberedWorkspaceDir() {
-    if (!existsSync(this.settingsFile)) return "";
+  resolveStagingPath(blobId) {
+    if (!/^[a-zA-Z0-9_-]{6,64}$/.test(blobId)) {
+      throw new Error(`Invalid staging blobId: ${blobId}`);
+    }
+    return join(this.stagingDir, `${blobId}.blob`);
+  }
+  writeBlobChunk(blobId, chunkIndex, data) {
+    this.ensureDirs();
+    const target = this.resolveStagingPath(blobId);
+    const bytesWritten = Buffer.byteLength(data, "utf8");
+    if (chunkIndex === 0) {
+      if (bytesWritten > MAX_STAGING_BLOB_BYTES) {
+        throw new Error("Staged payload exceeds maximum allowed size");
+      }
+      writeFileSync(target, data, "utf8");
+    } else {
+      if (!existsSync(target)) {
+        throw new Error(`Staging blob not initialized: ${blobId}`);
+      }
+      const existingSize = statSync(target).size;
+      if (existingSize + bytesWritten > MAX_STAGING_BLOB_BYTES) {
+        this.deleteBlob(blobId);
+        throw new Error("Staged payload exceeds maximum allowed size");
+      }
+      appendFileSync(target, data, "utf8");
+    }
+    return { blobId, chunkIndex, bytesWritten };
+  }
+  readBlob(blobId) {
+    const target = this.resolveStagingPath(blobId);
+    if (!existsSync(target)) {
+      throw new Error(`Staging blob not found: ${blobId}`);
+    }
+    return readFileSync(target, "utf8");
+  }
+  deleteBlob(blobId) {
+    if (!blobId) return;
     try {
-      const data = JSON.parse(readFileSync(this.settingsFile, "utf8"));
-      if (data.lastWorkspaceDir && existsSync(data.lastWorkspaceDir)) {
-        return data.lastWorkspaceDir;
+      const target = this.resolveStagingPath(blobId);
+      if (existsSync(target)) {
+        unlinkSync(target);
       }
     } catch {
+    }
+  }
+  consumeBlob(blobId) {
+    try {
+      return this.readBlob(blobId);
+    } finally {
+      this.deleteBlob(blobId);
+    }
+  }
+  loadSettingsObject() {
+    if (!existsSync(this.settingsFile)) return {};
+    try {
+      return JSON.parse(readFileSync(this.settingsFile, "utf8"));
+    } catch {
+      return {};
+    }
+  }
+  saveSettings(patch) {
+    try {
+      this.ensureDirs();
+      const prev = this.loadSettingsObject();
+      const next = {
+        ...prev,
+        ...patch.lastWorkspaceDir && existsSync(patch.lastWorkspaceDir) ? { lastWorkspaceDir: resolve(patch.lastWorkspaceDir) } : {},
+        ...patch.lang === "zh" || patch.lang === "en" ? { lang: patch.lang } : {},
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      writeFileSync(this.settingsFile, JSON.stringify(next, null, 2), "utf8");
+    } catch {
+    }
+  }
+  loadSavedLang() {
+    const s = this.loadSettingsObject();
+    return s.lang === "zh" || s.lang === "en" ? s.lang : void 0;
+  }
+  saveRememberedWorkspaceDir(dir) {
+    const clean = dir.trim();
+    if (!clean || !existsSync(clean)) return;
+    this.saveSettings({ lastWorkspaceDir: clean });
+  }
+  loadRememberedWorkspaceDir() {
+    const data = this.loadSettingsObject();
+    if (data.lastWorkspaceDir && existsSync(data.lastWorkspaceDir)) {
+      return data.lastWorkspaceDir;
     }
     return "";
   }
@@ -37179,32 +37278,61 @@ var AnnotatorStorage = class {
   }
   exportAnnotation(params) {
     this.ensureDirs();
+    const blobIds = [params.originalBlobId, params.annotatedBlobId, params.maskBlobId].filter(
+      (id) => Boolean(id)
+    );
+    let resolvedOriginalDataUrl = params.originalDataUrl;
+    let resolvedAnnotatedDataUrl = params.annotatedDataUrl;
+    let resolvedMaskDataUrl = params.maskDataUrl;
+    try {
+      if (params.originalBlobId) resolvedOriginalDataUrl = this.readBlob(params.originalBlobId);
+      if (params.annotatedBlobId) resolvedAnnotatedDataUrl = this.readBlob(params.annotatedBlobId);
+      if (params.maskBlobId) resolvedMaskDataUrl = this.readBlob(params.maskBlobId);
+    } finally {
+      for (const id of blobIds) {
+        this.deleteBlob(id);
+      }
+    }
+    if (!resolvedAnnotatedDataUrl) {
+      throw new Error("\u7F3A\u5C11\u6807\u6CE8\u56FE\u6570\u636E (annotatedDataUrl / annotatedBlobId)");
+    }
     const now = /* @__PURE__ */ new Date();
     const pad = (n) => String(n).padStart(2, "0");
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     const pageSuffix = params.pdfPage ? `_p${params.pdfPage}` : "";
     const slug = sanitizeSlug(params.imageName);
-    const exportId = `${stamp}_${slug}${pageSuffix}`;
-    const exportDir = join(this.exportsDir, exportId);
+    let exportId;
+    let exportDir;
+    if (params.batchId) {
+      if (!/^[a-zA-Z0-9_-]{4,64}$/.test(params.batchId)) {
+        throw new Error(`Invalid batchId: ${params.batchId}`);
+      }
+      const idxTag = pad(Math.max(1, params.batchIndex ?? 1));
+      exportId = `${params.batchId}/${idxTag}_${slug}${pageSuffix}`;
+      exportDir = join(this.exportsDir, params.batchId, `${idxTag}_${slug}${pageSuffix}`);
+    } else {
+      exportId = `${stamp}_${slug}${pageSuffix}`;
+      exportDir = join(this.exportsDir, exportId);
+    }
     mkdirSync(exportDir, { recursive: true });
     let originalPath = "";
     const isPdfSource = Boolean(params.sourcePdfPath || params.pdfPage);
     if (!isPdfSource && params.originalPath && existsSync(params.originalPath)) {
       originalPath = resolve(params.originalPath);
-    } else if (params.originalDataUrl) {
-      const parsed = parseDataUrl(params.originalDataUrl);
+    } else if (resolvedOriginalDataUrl) {
+      const parsed = parseDataUrl(resolvedOriginalDataUrl);
       const origName = params.pdfPage ? `page_${params.pdfPage}_original${parsed.ext}` : `original${parsed.ext}`;
       originalPath = join(exportDir, origName);
       writeFileSync(originalPath, parsed.buffer);
     } else if (params.originalPath && existsSync(params.originalPath)) {
       originalPath = resolve(params.originalPath);
     }
-    const annotatedParsed = parseDataUrl(params.annotatedDataUrl);
+    const annotatedParsed = parseDataUrl(resolvedAnnotatedDataUrl);
     const annotatedPath = join(exportDir, `annotated${annotatedParsed.ext}`);
     writeFileSync(annotatedPath, annotatedParsed.buffer);
     let maskPath;
-    if (params.maskDataUrl) {
-      const maskParsed = parseDataUrl(params.maskDataUrl);
+    if (resolvedMaskDataUrl) {
+      const maskParsed = parseDataUrl(resolvedMaskDataUrl);
       maskPath = join(exportDir, "mask.png");
       writeFileSync(maskPath, maskParsed.buffer);
     }
@@ -37268,7 +37396,120 @@ var AnnotatorStorage = class {
       annotationCount: count
     };
   }
+  finalizeBatchExport(params) {
+    this.ensureDirs();
+    if (!/^[a-zA-Z0-9_-]{4,64}$/.test(params.batchId)) {
+      throw new Error(`Invalid batchId: ${params.batchId}`);
+    }
+    if (!params.items || params.items.length === 0) {
+      throw new Error("\u6279\u91CF\u6253\u5305\u6E05\u5355\u4E3A\u7A7A");
+    }
+    const batchDir = join(this.exportsDir, params.batchId);
+    mkdirSync(batchDir, { recursive: true });
+    const normalizedItems = params.items.map((item, idx) => ({
+      ...item,
+      index: idx + 1,
+      itemNote: item.itemNote?.trim() || void 0
+    }));
+    const totalAnnotations = normalizedItems.reduce(
+      (sum, item) => sum + item.annotations.length,
+      0
+    );
+    const jsonPath = join(batchDir, "batch.json");
+    const markdownPath = join(batchDir, "batch.md");
+    const markdownSummary = buildBatchAnnotationMarkdown({
+      batchJsonPath: jsonPath,
+      globalSummaryNote: params.globalSummaryNote?.trim() || "",
+      items: normalizedItems
+    });
+    writeFileSync(
+      jsonPath,
+      JSON.stringify(
+        {
+          batchId: params.batchId,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          itemCount: normalizedItems.length,
+          totalAnnotations,
+          globalSummaryNote: params.globalSummaryNote?.trim() || "",
+          items: normalizedItems
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    writeFileSync(markdownPath, markdownSummary, "utf8");
+    const countNote = totalAnnotations > 0 ? ` \xB7 \u5171${totalAnnotations}\u5904\u6279\u6CE8` : "";
+    const label = `\u6279\u91CF\u6807\u6CE8: ${normalizedItems.length}\u9879${countNote}`;
+    return {
+      batchId: params.batchId,
+      batchDir,
+      jsonPath,
+      markdownPath,
+      markdownSummary,
+      label,
+      itemCount: normalizedItems.length,
+      totalAnnotations,
+      items: normalizedItems
+    };
+  }
 };
+function buildBatchAnnotationMarkdown(input2) {
+  const totalAnnotations = input2.items.reduce((sum, it) => sum + it.annotations.length, 0);
+  const lines = [
+    `[Image Annotation Package] (Batch / \u591A\u56FE\u6279\u91CF\u6253\u5305 \xB7 \u5171 ${input2.items.length} \u9879 \xB7 \u5408\u8BA1 ${totalAnnotations} \u5904\u6807\u6CE8)`,
+    `- \u6279\u91CF\u6E05\u5355 JSON: ${input2.batchJsonPath}`
+  ];
+  if (input2.globalSummaryNote) {
+    lines.push("", "### \u6574\u4F53\u4FEE\u6539\u8981\u6C42", input2.globalSummaryNote);
+  }
+  const total = input2.items.length;
+  for (let i = 0; i < total; i++) {
+    const item = input2.items[i];
+    const pageInfo = item.pdfPage ? ` \xB7 \u7B2C ${item.pdfPage}${item.pdfTotalPages ? ` / ${item.pdfTotalPages}` : ""} \u9875` : "";
+    lines.push(
+      "",
+      "---",
+      "",
+      `## \u56FE ${i + 1} / ${total}\uFF1A${item.imageName}${pageInfo} (${item.width}\xD7${item.height})`
+    );
+    if (item.sourcePdfPath) {
+      lines.push(`- \u6E90 PDF \u6587\u4EF6: ${item.sourcePdfPath}${pageInfo}`);
+    }
+    lines.push(
+      `- \u6807\u6CE8\u5408\u6210\u56FE (\u542B\u5708\u9009/\u7BAD\u5934/\u7F16\u53F7\uFF0C\u8BF7\u5148\u8C03\u7528 read_file \u9AD8\u6E05\u67E5\u770B): ${item.annotatedPath}`
+    );
+    if (item.originalPath) {
+      lines.push(
+        `- \u5E72\u51C0\u539F\u56FE (\u65E0\u6807\u8BB0\u5E95\u56FE\uFF0C\u5982\u9700\u91CD\u7ED8\u6216\u5C40\u90E8\u4FEE\u6539\u8BF7\u4EE5\u6B64\u56FE\u4E3A\u6E90\u56FE): ${item.originalPath}`
+      );
+    }
+    if (item.maskPath) {
+      lines.push(`- \u6D82\u62B9\u8499\u7248 Mask (\u767D\u8272\u533A\u57DF\u4E3A\u5F85\u4FEE\u6539\u8303\u56F4): ${item.maskPath}`);
+    }
+    if (item.annotations.length > 0) {
+      lines.push(`- \u6807\u6CE8\u660E\u7EC6 (${item.annotations.length} \u5904):`);
+      for (const ann of item.annotations) {
+        const badge = ann.num > 0 ? formatCircledNumber(ann.num) : "\u2022";
+        const typeName = TYPE_LABEL_ZH[ann.type] || ann.type;
+        let loc = "";
+        if (ann.pointPct && (ann.type === "pin" || ann.type === "text" || ann.type === "arrow")) {
+          loc = `\u70B9\u4F4D x:${ann.pointPct.x}%, y:${ann.pointPct.y}%`;
+        } else {
+          const xEnd = Math.min(100, Math.round((ann.bboxPct.x + ann.bboxPct.w) * 10) / 10);
+          const yEnd = Math.min(100, Math.round((ann.bboxPct.y + ann.bboxPct.h) * 10) / 10);
+          loc = `\u533A\u57DF x:${ann.bboxPct.x}%-${xEnd}%, y:${ann.bboxPct.y}%-${yEnd}%`;
+        }
+        const note = ann.text ? ` \u2014 ${ann.text}` : "";
+        lines.push(`  - **${badge} [${typeName} \xB7 ${loc}]**${note}`);
+      }
+    }
+    if (item.itemNote && item.itemNote !== input2.globalSummaryNote) {
+      lines.push(`- \u5355\u56FE\u8865\u5145\u8BF4\u660E: ${item.itemNote}`);
+    }
+  }
+  return lines.join("\n");
+}
 function buildAnnotationMarkdown(input2) {
   const pageInfo = input2.pdfPage ? ` \xB7 \u7B2C ${input2.pdfPage}${input2.pdfTotalPages ? ` / ${input2.pdfTotalPages}` : ""} \u9875` : "";
   const lines = [
@@ -37315,6 +37556,7 @@ function buildAnnotationMarkdown(input2) {
 // src/server/index.ts
 var APP_URI = "ui://image-annotator/app.html";
 var APP_MIME = "text/html;profile=mcp-app";
+var STDIO_MAX_BUFFER_BYTES = 128 * 1024 * 1024;
 function getCliArg(prefix) {
   const hit = process.argv.find((arg) => arg.startsWith(prefix));
   return hit ? hit.slice(prefix.length) : void 0;
@@ -37352,7 +37594,7 @@ function readAppHtml() {
 var server = new McpServer(
   {
     name: "image-annotator",
-    version: "0.3.0"
+    version: "0.4.0"
   },
   {
     capabilities: {
@@ -37402,10 +37644,11 @@ server.registerTool(
   "open_annotator",
   {
     title: "\u6253\u5F00\u56FE\u7247 / PDF \u6807\u6CE8\u753B\u677F",
-    description: "\u6253\u5F00\u4EA4\u4E92\u5F0F\u56FE\u7247\u4E0E PDF \u6807\u6CE8\u753B\u677F\uFF08\u652F\u6301\u62D6\u5165\u56FE\u7247\u6216 PDF\u3001Ctrl+V \u7C98\u8D34\u622A\u56FE/\u8DEF\u5F84\u6216\u6253\u5F00\u5DE5\u4F5C\u533A\u6587\u4EF6\uFF0C\u4F7F\u7528\u753B\u7B14\u5708\u9009\u3001\u65B9\u6846\u3001\u692D\u5706\u3001\u7BAD\u5934\u3001\u2460\u2461\u2462\u7F16\u53F7\u6279\u6CE8\u4E0E\u6D82\u62B9\u8499\u7248\uFF0C\u5E76\u4E00\u952E\u9644\u5230\u8F93\u5165\u6846\u6216\u53D1\u9001\u7ED9 AI\uFF09\u3002",
+    description: "\u6253\u5F00\u4EA4\u4E92\u5F0F\u56FE\u7247\u4E0E PDF \u6807\u6CE8\u753B\u677F\uFF08\u652F\u6301\u5355\u56FE\u3001\u591A\u9875 PDF \u4EE5\u53CA\u591A\u56FE\u6279\u91CF\u6253\u5305\u6807\u6CE8\uFF0C\u53EF\u62D6\u5165\u56FE\u7247\u6216 PDF\u3001Ctrl+V \u7C98\u8D34\u622A\u56FE/\u8DEF\u5F84\u6216\u4ECE\u5DE5\u4F5C\u533A\u9009\u62E9\uFF0C\u4F7F\u7528\u753B\u7B14\u5708\u9009\u3001\u65B9\u6846\u3001\u692D\u5706\u3001\u7BAD\u5934\u3001\u2460\u2461\u2462\u7F16\u53F7\u6279\u6CE8\u4E0E\u6D82\u62B9\u8499\u7248\uFF0C\u5E76\u4E00\u952E\u9644\u5230\u8F93\u5165\u6846\u6216\u76F4\u63A5\u53D1\u9001\u7ED9 AI\uFF09\u3002",
     inputSchema: {
       imagePath: external_exports.string().optional().describe("\u53EF\u9009\uFF1A\u76F4\u63A5\u8F7D\u5165\u753B\u677F\u7684\u672C\u5730\u56FE\u7247\u6216 PDF \u8DEF\u5F84"),
       filePath: external_exports.string().optional().describe("\u53EF\u9009\uFF1AimagePath \u7684\u522B\u540D\uFF0C\u76F4\u63A5\u8F7D\u5165\u672C\u5730\u56FE\u7247\u6216 PDF \u8DEF\u5F84"),
+      filePaths: external_exports.array(external_exports.string()).optional().describe("\u53EF\u9009\uFF1A\u4E00\u6B21\u8F7D\u5165\u591A\u5F20\u672C\u5730\u56FE\u7247\u6216 PDF \u8FDB\u5165\u591A\u56FE\u6253\u5305\u6E05\u5355\uFF0C\u9002\u5408\u6279\u91CF\u5BA1\u56FE\u4E0E\u4FEE\u6539"),
       workspaceDir: external_exports.string().optional().describe("\u53EF\u9009\uFF1A\u7528\u4E8E\u6D4F\u89C8\u56FE\u7247\u4E0E PDF \u5217\u8868\u7684\u5DE5\u4F5C\u533A\u76EE\u5F55\u8DEF\u5F84"),
       prompt: external_exports.string().optional().describe("\u53EF\u9009\uFF1A\u9884\u586B\u5230\u753B\u677F\u5E95\u90E8\u7684\u521D\u59CB\u8BF4\u660E\u6587\u5B57")
     },
@@ -37429,21 +37672,25 @@ server.registerTool(
     }
   },
   async (args) => {
+    const initialImagePaths = (args?.filePaths ?? []).filter((p) => Boolean(p && existsSync2(p))).map((p) => resolve2(p));
     const requestedPath = args?.filePath || args?.imagePath;
-    const initialImagePath = requestedPath && existsSync2(requestedPath) ? resolve2(requestedPath) : "";
+    const initialImagePath = requestedPath && existsSync2(requestedPath) ? resolve2(requestedPath) : initialImagePaths[0] || "";
     const workspaceDir = args?.workspaceDir && existsSync2(args.workspaceDir) ? resolve2(args.workspaceDir) : initialImagePath ? dirname2(initialImagePath) : resolveDefaultWorkspaceDir();
     if (workspaceDir) {
       storage.saveRememberedWorkspaceDir(workspaceDir);
     }
     const lastSession = storage.loadLastSession();
-    const textMsg = initialImagePath ? `\u5DF2\u5728\u6807\u6CE8\u753B\u677F\u4E2D\u51C6\u5907\u8F7D\u5165\u6587\u4EF6\uFF1A${initialImagePath}\u3002\u8BF7\u5728\u753B\u677F\u4E2D\u5708\u70B9\u6807\u6CE8\u540E\u70B9\u51FB\u300C\u9644\u5230\u8F93\u5165\u6846\u300D\u6216\u300C\u76F4\u63A5\u53D1\u9001\u300D\u3002` : "\u5DF2\u6253\u5F00\u56FE\u7247 / PDF \u6807\u6CE8\u753B\u677F\u3002\u53EF\u76F4\u63A5\u62D6\u5165\u56FE\u7247\u6216 PDF\u3001\u6309 Ctrl+V \u7C98\u8D34\u622A\u56FE/\u6587\u4EF6\u8DEF\u5F84\uFF0C\u6216\u5728\u300C\u5DE5\u4F5C\u533A\u300D\u4E2D\u9009\u62E9\u6587\u4EF6\u5F00\u59CB\u6807\u6CE8\u3002";
+    const savedLang = storage.loadSavedLang();
+    const textMsg = initialImagePaths.length > 1 ? `\u5DF2\u5728\u6807\u6CE8\u753B\u677F\u4E2D\u51C6\u5907\u6279\u91CF\u8F7D\u5165 ${initialImagePaths.length} \u4E2A\u6587\u4EF6\u3002\u8BF7\u5728\u753B\u677F\u4E2D\u9010\u5F20\u5708\u70B9\u6807\u6CE8\u540E\u70B9\u51FB\u300C\u6253\u5305\u9644\u5230\u8F93\u5165\u6846\u300D\u6216\u300C\u6253\u5305\u53D1\u9001\u300D\u3002` : initialImagePath ? `\u5DF2\u5728\u6807\u6CE8\u753B\u677F\u4E2D\u51C6\u5907\u8F7D\u5165\u6587\u4EF6\uFF1A${initialImagePath}\u3002\u8BF7\u5728\u753B\u677F\u4E2D\u5708\u70B9\u6807\u6CE8\u540E\u70B9\u51FB\u300C\u9644\u5230\u8F93\u5165\u6846\u300D\u6216\u300C\u76F4\u63A5\u53D1\u9001\u300D\u3002` : "\u5DF2\u6253\u5F00\u56FE\u7247 / PDF \u6807\u6CE8\u753B\u677F\u3002\u53EF\u76F4\u63A5\u62D6\u5165\u5355\u5F20\u6216\u591A\u5F20\u56FE\u7247/PDF\u3001\u6309 Ctrl+V \u7C98\u8D34\u622A\u56FE/\u6587\u4EF6\u8DEF\u5F84\uFF0C\u6216\u5728\u300C\u5DE5\u4F5C\u533A\u300D\u4E2D\u9009\u62E9\u6587\u4EF6\u5F00\u59CB\u6807\u6CE8\u3002";
     return {
       content: [{ type: "text", text: textMsg }],
       structuredContent: {
         initialImagePath,
+        initialImagePaths,
         workspaceDir,
         prompt: args?.prompt ?? "",
-        lastSession
+        lastSession,
+        savedLang
       }
     };
   }
@@ -37615,20 +37862,54 @@ server.registerTool(
   }
 );
 server.registerTool(
+  "app_stage_blob_chunk",
+  {
+    title: "Stage large upload or export payload chunk",
+    description: "Write one chunk of a large base64 or data URL payload to temporary staging storage",
+    inputSchema: {
+      blobId: external_exports.string(),
+      chunkIndex: external_exports.number().int().min(0),
+      data: external_exports.string()
+    },
+    _meta: APP_ONLY_META
+  },
+  async (args) => {
+    try {
+      const res = storage.writeBlobChunk(args.blobId, args.chunkIndex, args.data);
+      return {
+        content: [{ type: "text", text: `Staged chunk ${args.chunkIndex}` }],
+        structuredContent: { ok: true, ...res }
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: "text", text: message }],
+        structuredContent: { ok: false, error: message }
+      };
+    }
+  }
+);
+server.registerTool(
   "app_save_upload",
   {
     title: "Save uploaded source image or PDF",
     description: "Persist a dragged or pasted clean source file to plugin data storage",
     inputSchema: {
       imageName: external_exports.string(),
-      dataUrl: external_exports.string(),
+      dataUrl: external_exports.string().optional(),
+      blobId: external_exports.string().optional(),
       mimeHint: external_exports.string().optional()
     },
     _meta: APP_ONLY_META
   },
   async (args) => {
     try {
-      const saved = storage.saveUploadedSource(args.imageName, args.dataUrl, args.mimeHint);
+      const dataUrlOrBase64 = args.blobId ? storage.consumeBlob(args.blobId) : args.dataUrl;
+      if (!dataUrlOrBase64) {
+        throw new Error("\u7F3A\u5C11\u4E0A\u4F20\u6570\u636E (dataUrl / blobId)");
+      }
+      const saved = storage.saveUploadedSource(args.imageName, dataUrlOrBase64, args.mimeHint);
       return {
         content: [{ type: "text", text: `Saved ${saved.name}` }],
         structuredContent: { ok: true, ...saved }
@@ -37722,15 +38003,20 @@ server.registerTool(
       imageName: external_exports.string(),
       originalPath: external_exports.string().optional(),
       originalDataUrl: external_exports.string().optional(),
+      originalBlobId: external_exports.string().optional(),
       sourcePdfPath: external_exports.string().optional(),
       pdfPage: external_exports.number().int().min(1).optional(),
       pdfTotalPages: external_exports.number().int().min(1).optional(),
-      annotatedDataUrl: external_exports.string(),
+      annotatedDataUrl: external_exports.string().optional(),
+      annotatedBlobId: external_exports.string().optional(),
       maskDataUrl: external_exports.string().optional(),
+      maskBlobId: external_exports.string().optional(),
       width: external_exports.number(),
       height: external_exports.number(),
       annotations: external_exports.array(ExportAnnotationSummarySchema),
-      summaryNote: external_exports.string().optional()
+      summaryNote: external_exports.string().optional(),
+      batchId: external_exports.string().optional(),
+      batchIndex: external_exports.number().int().min(1).max(200).optional()
     },
     _meta: APP_ONLY_META
   },
@@ -37751,6 +38037,68 @@ server.registerTool(
     }
   }
 );
+var BatchItemExportSummarySchema = external_exports.object({
+  index: external_exports.number().int().min(1),
+  imageName: external_exports.string(),
+  width: external_exports.number(),
+  height: external_exports.number(),
+  originalPath: external_exports.string(),
+  sourcePdfPath: external_exports.string().optional(),
+  pdfPage: external_exports.number().int().min(1).optional(),
+  pdfTotalPages: external_exports.number().int().min(1).optional(),
+  annotatedPath: external_exports.string(),
+  maskPath: external_exports.string().optional(),
+  itemNote: external_exports.string().optional(),
+  annotations: external_exports.array(ExportAnnotationSummarySchema)
+});
+server.registerTool(
+  "app_finalize_batch",
+  {
+    title: "Finalize multi-image batch annotation package",
+    description: "Write batch.json and batch.md combining multiple exported annotated images or PDF pages",
+    inputSchema: {
+      batchId: external_exports.string(),
+      globalSummaryNote: external_exports.string().optional(),
+      items: external_exports.array(BatchItemExportSummarySchema).min(1)
+    },
+    _meta: APP_ONLY_META
+  },
+  async (args) => {
+    try {
+      const payload = storage.finalizeBatchExport(args);
+      return {
+        content: [{ type: "text", text: payload.markdownSummary }],
+        structuredContent: { ok: true, ...payload }
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: "text", text: message }],
+        structuredContent: { ok: false, error: message }
+      };
+    }
+  }
+);
+server.registerTool(
+  "app_save_settings",
+  {
+    title: "Save UI preferences",
+    description: "Persist user UI preferences such as display language",
+    inputSchema: {
+      lang: external_exports.enum(["zh", "en"]).optional(),
+      lastWorkspaceDir: external_exports.string().optional()
+    },
+    _meta: APP_ONLY_META
+  },
+  async (args) => {
+    storage.saveSettings(args);
+    return {
+      content: [{ type: "text", text: "Settings saved" }],
+      structuredContent: { ok: true }
+    };
+  }
+);
 server.registerTool(
   "app_get_last_session",
   {
@@ -37762,17 +38110,24 @@ server.registerTool(
   async () => {
     const lastSession = storage.loadLastSession();
     const defaultWorkspaceDir = resolveDefaultWorkspaceDir();
+    const savedLang = storage.loadSavedLang();
     return {
       content: [{ type: "text", text: "Session loaded" }],
       structuredContent: {
         lastSession,
-        defaultWorkspaceDir
+        defaultWorkspaceDir,
+        savedLang
       }
     };
   }
 );
 async function main() {
-  const transport = new StdioServerTransport();
+  const transport = new StdioServerTransport(process.stdin, process.stdout, {
+    maxBufferSize: STDIO_MAX_BUFFER_BYTES
+  });
+  transport.onerror = (err) => {
+    console.error("[image-annotator] transport error:", err);
+  };
   await server.connect(transport);
 }
 main().catch((err) => {

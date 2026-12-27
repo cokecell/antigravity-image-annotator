@@ -124,7 +124,7 @@ function drawBadgeAndLabel(
   // Draw optional short callout pill right next to the badge
   const trimmed = text.trim();
   if (trimmed) {
-    const labelText = trimmed.length > 28 ? `${trimmed.slice(0, 27)}…` : trimmed;
+    const labelText = trimmed.length > 38 ? `${trimmed.slice(0, 37)}…` : trimmed;
     const fontSize = Math.round(13 * scale);
     ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif`;
     const textW = ctx.measureText(labelText).width;

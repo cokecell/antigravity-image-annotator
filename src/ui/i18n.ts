@@ -8,6 +8,31 @@ export interface UiStrings {
   pickFileTitle: string;
   workspace: string;
   workspaceTitle: string;
+  batchBtn: string;
+  batchBtnCount: (count: number) => string;
+  batchBtnTitle: string;
+  batchHeader: (selected: number, total: number, totalMarks: number) => string;
+  batchAddCurrent: string;
+  batchAddFiles: string;
+  batchClear: string;
+  batchEmptyHint: string;
+  batchCardMarks: (count: number) => string;
+  batchRemoveTitle: string;
+  wsAddBatchTitle: string;
+  wsInBatchTitle: string;
+  summaryPlaceholderBatch: string;
+  btnDownloadBatch: (n: number) => string;
+  btnAttachBatch: (n: number) => string;
+  btnAttachedBatch: (n: number) => string;
+  btnSendBatch: (n: number) => string;
+  exportingBatchItem: (cur: number, total: number, name: string) => string;
+  toastBatchQueued: (n: number) => string;
+  toastBatchAdded: (name: string) => string;
+  toastBatchAttached: (n: number) => string;
+  toastBatchSent: (n: number) => string;
+  toastBatchExportCopied: (n: number) => string;
+  toastBatchExportDir: (dir: string) => string;
+  toastBatchCleared: string;
   toolSelect: string;
   toolPen: string;
   toolRect: string;
@@ -110,6 +135,32 @@ const ZH: UiStrings = {
   pickFileTitle: '选择本地图片或 PDF',
   workspace: '工作区',
   workspaceTitle: '展开/收起工作区缩略图栏',
+  batchBtn: '打包',
+  batchBtnCount: (count) => `打包 (${count})`,
+  batchBtnTitle: '展开/收起多图打包批量标注清单',
+  batchHeader: (selected, total, totalMarks) =>
+    `📦 多图打包清单 · 已选 ${selected} / ${total} 项（共 ${totalMarks} 处标注）`,
+  batchAddCurrent: '+ 加入当前图',
+  batchAddFiles: '+ 选多图',
+  batchClear: '清空清单',
+  batchEmptyHint: '在任意图片或 PDF 页上圈点标注，或点击左侧工作区「+」即可自动加入批量清单',
+  batchCardMarks: (count) => `${count} 处`,
+  batchRemoveTitle: '移出打包清单',
+  wsAddBatchTitle: '加入多图打包清单',
+  wsInBatchTitle: '已在打包清单中（点击移出）',
+  summaryPlaceholderBatch: '补充整体批量修改要求（可选，例如：统一调暖色调，按每张图红圈分别修改）...',
+  btnDownloadBatch: (n) => `💾 打包导出 (${n})`,
+  btnAttachBatch: (n) => `📎 打包附到输入框 (${n})`,
+  btnAttachedBatch: (n) => `✓ 已附批量标注 (${n})`,
+  btnSendBatch: (n) => `🚀 打包发送 (${n})`,
+  exportingBatchItem: (cur, total, name) => `正在打包导出第 ${cur} / ${total} 项：${name}...`,
+  toastBatchQueued: (n) => `📦 已批量加入 ${n} 项到打包清单，逐张圈点后可一键打包发送！`,
+  toastBatchAdded: (name) => `📦 已加入打包清单：${name}`,
+  toastBatchAttached: (n) => `✅ 已将 ${n} 项批量标注附到输入框！补充文字后即可发送`,
+  toastBatchSent: (n) => `🚀 已将 ${n} 项多图批量标注包发送给 AI！`,
+  toastBatchExportCopied: (n) => `💾 已打包导出 ${n} 项并复制批量清单到剪贴板`,
+  toastBatchExportDir: (dir) => `💾 批量标注包已导出到：${dir}`,
+  toastBatchCleared: '已清空多图打包清单',
   toolSelect: '选择 / 拖动标注 (V)',
   toolPen: '画笔圈选 (P)',
   toolRect: '矩形框 (R)',
@@ -220,6 +271,32 @@ const EN: UiStrings = {
   pickFileTitle: 'Open local image or PDF',
   workspace: 'Files',
   workspaceTitle: 'Toggle workspace thumbnails sidebar',
+  batchBtn: 'Batch',
+  batchBtnCount: (count) => `Batch (${count})`,
+  batchBtnTitle: 'Toggle multi-image / multi-page batch packaging queue',
+  batchHeader: (selected, total, totalMarks) =>
+    `📦 Batch Queue · ${selected} / ${total} selected (${totalMarks} marks)`,
+  batchAddCurrent: '+ Add Current',
+  batchAddFiles: '+ Add Files',
+  batchClear: 'Clear Batch',
+  batchEmptyHint: 'Annotate any image/PDF page or click "+" in Files to build a multi-image batch package',
+  batchCardMarks: (count) => `${count} mark${count === 1 ? '' : 's'}`,
+  batchRemoveTitle: 'Remove from batch queue',
+  wsAddBatchTitle: 'Add to batch queue',
+  wsInBatchTitle: 'In batch queue (click to remove)',
+  summaryPlaceholderBatch: 'Optional overall batch instruction (e.g. keep consistent lighting, apply circled fixes on each image)...',
+  btnDownloadBatch: (n) => `💾 Export Batch (${n})`,
+  btnAttachBatch: (n) => `📎 Attach Batch (${n})`,
+  btnAttachedBatch: (n) => `✓ Batch Attached (${n})`,
+  btnSendBatch: (n) => `🚀 Send Batch (${n})`,
+  exportingBatchItem: (cur, total, name) => `Exporting batch ${cur} / ${total}: ${name}...`,
+  toastBatchQueued: (n) => `📦 Added ${n} items to Batch Queue — annotate each and send together!`,
+  toastBatchAdded: (name) => `📦 Added to Batch Queue: ${name}`,
+  toastBatchAttached: (n) => `✅ Attached ${n}-item batch annotation package to chat!`,
+  toastBatchSent: (n) => `🚀 Sent ${n}-item batch annotation package to AI!`,
+  toastBatchExportCopied: (n) => `💾 Exported ${n}-item batch package & copied summary to clipboard`,
+  toastBatchExportDir: (dir) => `💾 Batch package exported to: ${dir}`,
+  toastBatchCleared: 'Cleared batch queue',
   toolSelect: 'Select / Move (V)',
   toolPen: 'Freehand Pen (P)',
   toolRect: 'Rectangle (R)',

@@ -1,8 +1,8 @@
 {
   "name": "image-annotator",
   "displayName": "图片标注 (Image Annotator)",
-  "description": "Interactive image & multi-page PDF markup MCP App for Antigravity — circle, box, arrow, ①②③ numbered pins, inpaint mask, and one-click attach/send to AI. 反重力交互式图片与多页 PDF 圈点标注插件。",
-  "version": "0.3.0",
+  "description": "Interactive image, multi-page PDF & multi-image batch markup MCP App for Antigravity — circle, box, arrow, ①②③ numbered pins, inpaint mask, batch packaging, and one-click attach/send to AI. 反重力交互式图片、多页 PDF 与多图批量打包标注插件。",
+  "version": "0.4.0",
   "author": {
     "name": "cokecell",
     "url": "https://github.com/cokecell"

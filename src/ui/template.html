@@ -19,7 +19,10 @@
         <button id="btn-toggle-workspace" class="tb-btn" title="浏览工作区图片与 PDF">
           <span class="ico">🗂️</span><span class="lbl">工作区</span>
         </button>
-        <input id="file-input" type="file" accept="image/*,.pdf,application/pdf" hidden />
+        <button id="btn-batch" class="tb-btn" title="多图打包批量标注清单">
+          <span class="ico">📦</span><span class="lbl" id="btn-batch-lbl">打包</span>
+        </button>
+        <input id="file-input" type="file" accept="image/*,.pdf,application/pdf" multiple hidden />
       </div>
 
       <div class="tb-sep"></div>
@@ -174,6 +177,19 @@
         </div>
       </main>
     </div>
+
+    <!-- Multi-Image / Multi-Page Batch Packaging Strip -->
+    <section id="batch-bar" class="batch-bar" hidden>
+      <div class="batch-bar-header">
+        <span id="batch-count-label" class="batch-count-label">📦 多图打包清单 · 0 项</span>
+        <div class="batch-bar-actions">
+          <button id="btn-batch-add-current" class="batch-mini-btn" hidden>+ 加入当前图</button>
+          <button id="btn-batch-add-files" class="batch-mini-btn">+ 选多图</button>
+          <button id="btn-batch-clear" class="batch-mini-btn danger">清空清单</button>
+        </div>
+      </div>
+      <div id="batch-list" class="batch-list"></div>
+    </section>
 
     <!-- Annotation Chips Strip -->
     <section id="ann-strip" class="ann-strip" hidden>

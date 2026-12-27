@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   mkdirSync,
@@ -8,11 +9,14 @@ import {
   readFileSync,
   readSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   normalizeDroppedPath,
+  type BatchExportResultPayload,
+  type BatchItemExportSummary,
   type DraftState,
   type ExportAnnotationSummary,
   type ExportResultPayload,
@@ -64,6 +68,8 @@ const TYPE_LABEL_ZH: Record<string, string> = {
 const INLINE_MAX_BYTES = 5 * 1024 * 1024; // Files >5MB use chunked transfer
 const CHUNK_SIZE = 2 * 1024 * 1024; // 2MB raw (~2.67MB base64) per chunk
 const MAX_FILE_BYTES = 120 * 1024 * 1024; // 120MB ceiling for large multi-page PDFs
+const MAX_STAGING_BLOB_BYTES = 200 * 1024 * 1024; // 200MB text/base64 ceiling for staged uploads/exports
+const STAGING_TTL_MS = 6 * 60 * 60 * 1000; // Auto-prune orphaned staging blobs after 6h
 
 export function formatCircledNumber(num: number): string {
   if (num >= 1 && num <= CIRCLED_NUMS.length) return CIRCLED_NUMS[num - 1];
@@ -83,11 +89,15 @@ function sanitizeSlug(name: string): string {
 }
 
 function parseDataUrl(dataUrl: string): { mime: string; ext: string; buffer: Buffer } {
-  const match = /^data:([^;,]+);base64,(.+)$/s.exec(dataUrl);
-  if (!match) {
+  const sep = dataUrl.indexOf(';base64,');
+  if (!dataUrl.startsWith('data:') || sep < 5) {
     throw new Error('Invalid base64 data URL');
   }
-  const mime = match[1].toLowerCase();
+  const mime = dataUrl.slice(5, sep).split(';')[0].trim().toLowerCase();
+  const base64Body = dataUrl.slice(sep + 8);
+  if (!mime || !base64Body) {
+    throw new Error('Invalid base64 data URL');
+  }
   const extMap: Record<string, string> = {
     'image/png': '.png',
     'image/jpeg': '.jpg',
@@ -99,7 +109,7 @@ function parseDataUrl(dataUrl: string): { mime: string; ext: string; buffer: Buf
   return {
     mime,
     ext: extMap[mime] ?? '.png',
-    buffer: Buffer.from(match[2], 'base64'),
+    buffer: Buffer.from(base64Body, 'base64'),
   };
 }
 
@@ -123,6 +133,7 @@ export class AnnotatorStorage {
   readonly draftsDir: string;
   readonly uploadsDir: string;
   readonly exportsDir: string;
+  readonly stagingDir: string;
   readonly settingsFile: string;
   readonly pdfAssetsDir: string;
 
@@ -131,45 +142,158 @@ export class AnnotatorStorage {
     this.draftsDir = join(this.dataDir, 'drafts');
     this.uploadsDir = join(this.dataDir, 'uploads');
     this.exportsDir = join(this.dataDir, 'exports');
+    this.stagingDir = join(this.dataDir, '.staging');
     this.settingsFile = join(this.dataDir, 'settings.json');
     this.pdfAssetsDir = resolve(pdfAssetsDir);
     this.ensureDirs();
+    this.cleanupStaleStaging();
   }
 
   private ensureDirs(): void {
-    for (const dir of [this.dataDir, this.draftsDir, this.uploadsDir, this.exportsDir]) {
+    for (const dir of [
+      this.dataDir,
+      this.draftsDir,
+      this.uploadsDir,
+      this.exportsDir,
+      this.stagingDir,
+    ]) {
       if (!existsSync(dir)) {
         mkdirSync(dir, { recursive: true });
       }
     }
   }
 
-  saveRememberedWorkspaceDir(dir: string): void {
-    const clean = dir.trim();
-    if (!clean || !existsSync(clean)) return;
+  private cleanupStaleStaging(): void {
     try {
-      this.ensureDirs();
-      writeFileSync(
-        this.settingsFile,
-        JSON.stringify({ lastWorkspaceDir: resolve(clean), updatedAt: new Date().toISOString() }, null, 2),
-        'utf8',
-      );
+      const now = Date.now();
+      for (const name of readdirSync(this.stagingDir)) {
+        if (!name.endsWith('.blob')) continue;
+        const p = join(this.stagingDir, name);
+        try {
+          if (now - statSync(p).mtimeMs > STAGING_TTL_MS) {
+            unlinkSync(p);
+          }
+        } catch {
+          // ignore
+        }
+      }
     } catch {
       // ignore
     }
   }
 
-  loadRememberedWorkspaceDir(): string {
-    if (!existsSync(this.settingsFile)) return '';
+  private resolveStagingPath(blobId: string): string {
+    if (!/^[a-zA-Z0-9_-]{6,64}$/.test(blobId)) {
+      throw new Error(`Invalid staging blobId: ${blobId}`);
+    }
+    return join(this.stagingDir, `${blobId}.blob`);
+  }
+
+  writeBlobChunk(
+    blobId: string,
+    chunkIndex: number,
+    data: string,
+  ): { blobId: string; chunkIndex: number; bytesWritten: number } {
+    this.ensureDirs();
+    const target = this.resolveStagingPath(blobId);
+    const bytesWritten = Buffer.byteLength(data, 'utf8');
+    if (chunkIndex === 0) {
+      if (bytesWritten > MAX_STAGING_BLOB_BYTES) {
+        throw new Error('Staged payload exceeds maximum allowed size');
+      }
+      writeFileSync(target, data, 'utf8');
+    } else {
+      if (!existsSync(target)) {
+        throw new Error(`Staging blob not initialized: ${blobId}`);
+      }
+      const existingSize = statSync(target).size;
+      if (existingSize + bytesWritten > MAX_STAGING_BLOB_BYTES) {
+        this.deleteBlob(blobId);
+        throw new Error('Staged payload exceeds maximum allowed size');
+      }
+      appendFileSync(target, data, 'utf8');
+    }
+    return { blobId, chunkIndex, bytesWritten };
+  }
+
+  readBlob(blobId: string): string {
+    const target = this.resolveStagingPath(blobId);
+    if (!existsSync(target)) {
+      throw new Error(`Staging blob not found: ${blobId}`);
+    }
+    return readFileSync(target, 'utf8');
+  }
+
+  deleteBlob(blobId?: string): void {
+    if (!blobId) return;
     try {
-      const data = JSON.parse(readFileSync(this.settingsFile, 'utf8')) as {
-        lastWorkspaceDir?: string;
-      };
-      if (data.lastWorkspaceDir && existsSync(data.lastWorkspaceDir)) {
-        return data.lastWorkspaceDir;
+      const target = this.resolveStagingPath(blobId);
+      if (existsSync(target)) {
+        unlinkSync(target);
       }
     } catch {
       // ignore
+    }
+  }
+
+  consumeBlob(blobId: string): string {
+    try {
+      return this.readBlob(blobId);
+    } finally {
+      this.deleteBlob(blobId);
+    }
+  }
+
+  private loadSettingsObject(): {
+    lastWorkspaceDir?: string;
+    lang?: 'zh' | 'en';
+    updatedAt?: string;
+  } {
+    if (!existsSync(this.settingsFile)) return {};
+    try {
+      return JSON.parse(readFileSync(this.settingsFile, 'utf8')) as {
+        lastWorkspaceDir?: string;
+        lang?: 'zh' | 'en';
+        updatedAt?: string;
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  saveSettings(patch: { lastWorkspaceDir?: string; lang?: 'zh' | 'en' }): void {
+    try {
+      this.ensureDirs();
+      const prev = this.loadSettingsObject();
+      const next = {
+        ...prev,
+        ...(patch.lastWorkspaceDir && existsSync(patch.lastWorkspaceDir)
+          ? { lastWorkspaceDir: resolve(patch.lastWorkspaceDir) }
+          : {}),
+        ...(patch.lang === 'zh' || patch.lang === 'en' ? { lang: patch.lang } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      writeFileSync(this.settingsFile, JSON.stringify(next, null, 2), 'utf8');
+    } catch {
+      // ignore
+    }
+  }
+
+  loadSavedLang(): 'zh' | 'en' | undefined {
+    const s = this.loadSettingsObject();
+    return s.lang === 'zh' || s.lang === 'en' ? s.lang : undefined;
+  }
+
+  saveRememberedWorkspaceDir(dir: string): void {
+    const clean = dir.trim();
+    if (!clean || !existsSync(clean)) return;
+    this.saveSettings({ lastWorkspaceDir: clean });
+  }
+
+  loadRememberedWorkspaceDir(): string {
+    const data = this.loadSettingsObject();
+    if (data.lastWorkspaceDir && existsSync(data.lastWorkspaceDir)) {
+      return data.lastWorkspaceDir;
     }
     return '';
   }
@@ -541,17 +665,42 @@ export class AnnotatorStorage {
     imageName: string;
     originalPath?: string;
     originalDataUrl?: string;
+    originalBlobId?: string;
     sourcePdfPath?: string;
     pdfPage?: number;
     pdfTotalPages?: number;
-    annotatedDataUrl: string;
+    annotatedDataUrl?: string;
+    annotatedBlobId?: string;
     maskDataUrl?: string;
+    maskBlobId?: string;
     width: number;
     height: number;
     annotations: ExportAnnotationSummary[];
     summaryNote?: string;
+    batchId?: string;
+    batchIndex?: number;
   }): ExportResultPayload {
     this.ensureDirs();
+
+    const blobIds = [params.originalBlobId, params.annotatedBlobId, params.maskBlobId].filter(
+      (id): id is string => Boolean(id),
+    );
+    let resolvedOriginalDataUrl = params.originalDataUrl;
+    let resolvedAnnotatedDataUrl = params.annotatedDataUrl;
+    let resolvedMaskDataUrl = params.maskDataUrl;
+    try {
+      if (params.originalBlobId) resolvedOriginalDataUrl = this.readBlob(params.originalBlobId);
+      if (params.annotatedBlobId) resolvedAnnotatedDataUrl = this.readBlob(params.annotatedBlobId);
+      if (params.maskBlobId) resolvedMaskDataUrl = this.readBlob(params.maskBlobId);
+    } finally {
+      for (const id of blobIds) {
+        this.deleteBlob(id);
+      }
+    }
+
+    if (!resolvedAnnotatedDataUrl) {
+      throw new Error('缺少标注图数据 (annotatedDataUrl / annotatedBlobId)');
+    }
 
     const now = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');
@@ -560,8 +709,19 @@ export class AnnotatorStorage {
       `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     const pageSuffix = params.pdfPage ? `_p${params.pdfPage}` : '';
     const slug = sanitizeSlug(params.imageName);
-    const exportId = `${stamp}_${slug}${pageSuffix}`;
-    const exportDir = join(this.exportsDir, exportId);
+    let exportId: string;
+    let exportDir: string;
+    if (params.batchId) {
+      if (!/^[a-zA-Z0-9_-]{4,64}$/.test(params.batchId)) {
+        throw new Error(`Invalid batchId: ${params.batchId}`);
+      }
+      const idxTag = pad(Math.max(1, params.batchIndex ?? 1));
+      exportId = `${params.batchId}/${idxTag}_${slug}${pageSuffix}`;
+      exportDir = join(this.exportsDir, params.batchId, `${idxTag}_${slug}${pageSuffix}`);
+    } else {
+      exportId = `${stamp}_${slug}${pageSuffix}`;
+      exportDir = join(this.exportsDir, exportId);
+    }
     mkdirSync(exportDir, { recursive: true });
 
     // 1. Resolve or save clean original image (for PDFs, always save the clean rendered page PNG!)
@@ -569,8 +729,8 @@ export class AnnotatorStorage {
     const isPdfSource = Boolean(params.sourcePdfPath || params.pdfPage);
     if (!isPdfSource && params.originalPath && existsSync(params.originalPath)) {
       originalPath = resolve(params.originalPath);
-    } else if (params.originalDataUrl) {
-      const parsed = parseDataUrl(params.originalDataUrl);
+    } else if (resolvedOriginalDataUrl) {
+      const parsed = parseDataUrl(resolvedOriginalDataUrl);
       const origName = params.pdfPage ? `page_${params.pdfPage}_original${parsed.ext}` : `original${parsed.ext}`;
       originalPath = join(exportDir, origName);
       writeFileSync(originalPath, parsed.buffer);
@@ -579,14 +739,14 @@ export class AnnotatorStorage {
     }
 
     // 2. Save high-res composited annotated image
-    const annotatedParsed = parseDataUrl(params.annotatedDataUrl);
+    const annotatedParsed = parseDataUrl(resolvedAnnotatedDataUrl);
     const annotatedPath = join(exportDir, `annotated${annotatedParsed.ext}`);
     writeFileSync(annotatedPath, annotatedParsed.buffer);
 
     // 3. Optional black-and-white mask image
     let maskPath: string | undefined;
-    if (params.maskDataUrl) {
-      const maskParsed = parseDataUrl(params.maskDataUrl);
+    if (resolvedMaskDataUrl) {
+      const maskParsed = parseDataUrl(resolvedMaskDataUrl);
       maskPath = join(exportDir, 'mask.png');
       writeFileSync(maskPath, maskParsed.buffer);
     }
@@ -660,6 +820,145 @@ export class AnnotatorStorage {
       annotationCount: count,
     };
   }
+
+  finalizeBatchExport(params: {
+    batchId: string;
+    globalSummaryNote?: string;
+    items: BatchItemExportSummary[];
+  }): BatchExportResultPayload {
+    this.ensureDirs();
+    if (!/^[a-zA-Z0-9_-]{4,64}$/.test(params.batchId)) {
+      throw new Error(`Invalid batchId: ${params.batchId}`);
+    }
+    if (!params.items || params.items.length === 0) {
+      throw new Error('批量打包清单为空');
+    }
+
+    const batchDir = join(this.exportsDir, params.batchId);
+    mkdirSync(batchDir, { recursive: true });
+
+    const normalizedItems: BatchItemExportSummary[] = params.items.map((item, idx) => ({
+      ...item,
+      index: idx + 1,
+      itemNote: item.itemNote?.trim() || undefined,
+    }));
+
+    const totalAnnotations = normalizedItems.reduce(
+      (sum, item) => sum + item.annotations.length,
+      0,
+    );
+
+    const jsonPath = join(batchDir, 'batch.json');
+    const markdownPath = join(batchDir, 'batch.md');
+
+    const markdownSummary = buildBatchAnnotationMarkdown({
+      batchJsonPath: jsonPath,
+      globalSummaryNote: params.globalSummaryNote?.trim() || '',
+      items: normalizedItems,
+    });
+
+    writeFileSync(
+      jsonPath,
+      JSON.stringify(
+        {
+          batchId: params.batchId,
+          createdAt: new Date().toISOString(),
+          itemCount: normalizedItems.length,
+          totalAnnotations,
+          globalSummaryNote: params.globalSummaryNote?.trim() || '',
+          items: normalizedItems,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    writeFileSync(markdownPath, markdownSummary, 'utf8');
+
+    const countNote = totalAnnotations > 0 ? ` · 共${totalAnnotations}处批注` : '';
+    const label = `批量标注: ${normalizedItems.length}项${countNote}`;
+
+    return {
+      batchId: params.batchId,
+      batchDir,
+      jsonPath,
+      markdownPath,
+      markdownSummary,
+      label,
+      itemCount: normalizedItems.length,
+      totalAnnotations,
+      items: normalizedItems,
+    };
+  }
+}
+
+export function buildBatchAnnotationMarkdown(input: {
+  batchJsonPath: string;
+  globalSummaryNote: string;
+  items: BatchItemExportSummary[];
+}): string {
+  const totalAnnotations = input.items.reduce((sum, it) => sum + it.annotations.length, 0);
+  const lines: string[] = [
+    `[Image Annotation Package] (Batch / 多图批量打包 · 共 ${input.items.length} 项 · 合计 ${totalAnnotations} 处标注)`,
+    `- 批量清单 JSON: ${input.batchJsonPath}`,
+  ];
+
+  if (input.globalSummaryNote) {
+    lines.push('', '### 整体修改要求', input.globalSummaryNote);
+  }
+
+  const total = input.items.length;
+  for (let i = 0; i < total; i++) {
+    const item = input.items[i];
+    const pageInfo = item.pdfPage
+      ? ` · 第 ${item.pdfPage}${item.pdfTotalPages ? ` / ${item.pdfTotalPages}` : ''} 页`
+      : '';
+    lines.push(
+      '',
+      '---',
+      '',
+      `## 图 ${i + 1} / ${total}：${item.imageName}${pageInfo} (${item.width}×${item.height})`,
+    );
+    if (item.sourcePdfPath) {
+      lines.push(`- 源 PDF 文件: ${item.sourcePdfPath}${pageInfo}`);
+    }
+    lines.push(
+      `- 标注合成图 (含圈选/箭头/编号，请先调用 read_file 高清查看): ${item.annotatedPath}`,
+    );
+    if (item.originalPath) {
+      lines.push(
+        `- 干净原图 (无标记底图，如需重绘或局部修改请以此图为源图): ${item.originalPath}`,
+      );
+    }
+    if (item.maskPath) {
+      lines.push(`- 涂抹蒙版 Mask (白色区域为待修改范围): ${item.maskPath}`);
+    }
+
+    if (item.annotations.length > 0) {
+      lines.push(`- 标注明细 (${item.annotations.length} 处):`);
+      for (const ann of item.annotations) {
+        const badge = ann.num > 0 ? formatCircledNumber(ann.num) : '•';
+        const typeName = TYPE_LABEL_ZH[ann.type] || ann.type;
+        let loc = '';
+        if (ann.pointPct && (ann.type === 'pin' || ann.type === 'text' || ann.type === 'arrow')) {
+          loc = `点位 x:${ann.pointPct.x}%, y:${ann.pointPct.y}%`;
+        } else {
+          const xEnd = Math.min(100, Math.round((ann.bboxPct.x + ann.bboxPct.w) * 10) / 10);
+          const yEnd = Math.min(100, Math.round((ann.bboxPct.y + ann.bboxPct.h) * 10) / 10);
+          loc = `区域 x:${ann.bboxPct.x}%-${xEnd}%, y:${ann.bboxPct.y}%-${yEnd}%`;
+        }
+        const note = ann.text ? ` — ${ann.text}` : '';
+        lines.push(`  - **${badge} [${typeName} · ${loc}]**${note}`);
+      }
+    }
+
+    if (item.itemNote && item.itemNote !== input.globalSummaryNote) {
+      lines.push(`- 单图补充说明: ${item.itemNote}`);
+    }
+  }
+
+  return lines.join('\n');
 }
 
 export function buildAnnotationMarkdown(input: {

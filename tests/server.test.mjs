@@ -251,6 +251,226 @@ test('MCP App server: handshake, UI HTML, drag-drop path resolution, PDF chunkin
     assert.ok(exp.markdownSummary.includes('源 PDF 文件:'));
     assert.ok(exp.markdownSummary.includes('第 3 / 5 页'));
     assert.ok(exp.label.includes('P3'));
+
+    // 9. Verify chunked blob staging for large uploads & exports + cleanup + path traversal guard
+    const invalidBlobRes = await client.request('tools/call', {
+      name: 'app_stage_blob_chunk',
+      arguments: { blobId: '../escape', chunkIndex: 0, data: 'abc' },
+    });
+    assert.equal(invalidBlobRes.isError, true);
+
+    const stagePayload = async (blobId, content) => {
+      const mid = Math.ceil(content.length / 2);
+      const c0 = await client.request('tools/call', {
+        name: 'app_stage_blob_chunk',
+        arguments: { blobId, chunkIndex: 0, data: content.slice(0, mid) },
+      });
+      assert.equal(c0.structuredContent.ok, true);
+      const c1 = await client.request('tools/call', {
+        name: 'app_stage_blob_chunk',
+        arguments: { blobId, chunkIndex: 1, data: content.slice(mid) },
+      });
+      assert.equal(c1.structuredContent.ok, true);
+    };
+
+    await stagePayload('upload_chunked_1', TINY_PNG);
+    const stagedUpload = await client.request('tools/call', {
+      name: 'app_save_upload',
+      arguments: { imageName: 'big_poster.png', blobId: 'upload_chunked_1' },
+    });
+    assert.equal(stagedUpload.structuredContent.ok, true);
+    assert.ok(existsSync(stagedUpload.structuredContent.originalPath));
+
+    await stagePayload('exp_orig_chunked_1', TINY_PNG);
+    await stagePayload('exp_annot_chunked_1', TINY_PNG);
+    await stagePayload('exp_mask_chunked_1', TINY_PNG);
+    const stagedExport = await client.request('tools/call', {
+      name: 'app_export_annotation',
+      arguments: {
+        imageName: '80x200cm_250DPI.pdf',
+        sourcePdfPath: largePdf.path,
+        pdfPage: 1,
+        pdfTotalPages: 1,
+        originalBlobId: 'exp_orig_chunked_1',
+        annotatedBlobId: 'exp_annot_chunked_1',
+        maskBlobId: 'exp_mask_chunked_1',
+        width: 1440,
+        height: 3600,
+        annotations: [],
+      },
+    });
+    assert.equal(stagedExport.structuredContent.ok, true);
+    assert.ok(existsSync(stagedExport.structuredContent.annotatedPath));
+    assert.ok(existsSync(stagedExport.structuredContent.originalPath));
+    assert.ok(existsSync(stagedExport.structuredContent.maskPath));
+    assert.equal(readdirSync(join(dataDir, '.staging')).length, 0, 'Staging blobs must be cleaned up');
+
+    // 10. Regression test: single inline JSON-RPC message >10 MB must NOT crash StdioServerTransport
+    const hugeBase64 = 'A'.repeat(11 * 1024 * 1024);
+    const hugeDataUrl = `data:image/png;base64,${hugeBase64}`;
+    const hugeRes = await client.request('tools/call', {
+      name: 'app_export_annotation',
+      arguments: {
+        imageName: 'huge_inline_regression.png',
+        annotatedDataUrl: hugeDataUrl,
+        width: 1440,
+        height: 3600,
+        annotations: [],
+      },
+    });
+    assert.equal(hugeRes.structuredContent.ok, true);
+    assert.ok(existsSync(hugeRes.structuredContent.annotatedPath));
+
+    // Verify server connection remains healthy after >10 MB message
+    const pingSession = await client.request('tools/call', {
+      name: 'app_get_last_session',
+      arguments: {},
+    });
+    assert.ok(pingSession.structuredContent);
+
+    // 11. Verify Multi-Image / Multi-Page Batch Packaging (v0.4.0)
+    const batchId = 'batch_test_001';
+    const bItem1 = await client.request('tools/call', {
+      name: 'app_export_annotation',
+      arguments: {
+        imageName: sampleImg.name,
+        originalPath: sampleImg.path,
+        annotatedDataUrl: TINY_PNG,
+        maskDataUrl: TINY_PNG,
+        width: 1920,
+        height: 1080,
+        batchId,
+        batchIndex: 1,
+        annotations: [
+          {
+            num: 1,
+            type: 'ellipse',
+            color: '#ef4444',
+            text: '压暗吊顶灯带',
+            bboxPct: { x: 10, y: 12, w: 30, h: 15 },
+          },
+        ],
+      },
+    });
+    assert.equal(bItem1.structuredContent.ok, true);
+    assert.ok(existsSync(bItem1.structuredContent.annotatedPath));
+    assert.ok(bItem1.structuredContent.exportDir.includes(batchId));
+
+    const bItem2 = await client.request('tools/call', {
+      name: 'app_export_annotation',
+      arguments: {
+        imageName: largePdf.name,
+        sourcePdfPath: largePdf.path,
+        pdfPage: 2,
+        pdfTotalPages: 5,
+        originalDataUrl: TINY_PNG,
+        annotatedDataUrl: TINY_PNG,
+        width: 2200,
+        height: 1550,
+        batchId,
+        batchIndex: 2,
+        annotations: [
+          {
+            num: 1,
+            type: 'arrow',
+            color: '#3b82f6',
+            text: '放大标题字号',
+            bboxPct: { x: 40, y: 20, w: 12, h: 10 },
+            pointPct: { x: 52, y: 30 },
+          },
+          {
+            num: 2,
+            type: 'rect',
+            color: '#f59e0b',
+            text: '对齐图例边界',
+            bboxPct: { x: 60, y: 70, w: 25, h: 18 },
+          },
+        ],
+      },
+    });
+    assert.equal(bItem2.structuredContent.ok, true);
+    assert.ok(existsSync(bItem2.structuredContent.annotatedPath));
+    assert.ok(existsSync(bItem2.structuredContent.originalPath));
+
+    const batchFinal = await client.request('tools/call', {
+      name: 'app_finalize_batch',
+      arguments: {
+        batchId,
+        globalSummaryNote: '统一保持暖色调与构图不变，按两张图编号分别修改',
+        items: [
+          {
+            index: 1,
+            imageName: sampleImg.name,
+            width: 1920,
+            height: 1080,
+            originalPath: bItem1.structuredContent.originalPath,
+            annotatedPath: bItem1.structuredContent.annotatedPath,
+            maskPath: bItem1.structuredContent.maskPath,
+            annotations: [
+              {
+                num: 1,
+                type: 'ellipse',
+                color: '#ef4444',
+                text: '压暗吊顶灯带',
+                bboxPct: { x: 10, y: 12, w: 30, h: 15 },
+              },
+            ],
+          },
+          {
+            index: 2,
+            imageName: largePdf.name,
+            width: 2200,
+            height: 1550,
+            originalPath: bItem2.structuredContent.originalPath,
+            sourcePdfPath: largePdf.path,
+            pdfPage: 2,
+            pdfTotalPages: 5,
+            annotatedPath: bItem2.structuredContent.annotatedPath,
+            annotations: [
+              {
+                num: 1,
+                type: 'arrow',
+                color: '#3b82f6',
+                text: '放大标题字号',
+                bboxPct: { x: 40, y: 20, w: 12, h: 10 },
+                pointPct: { x: 52, y: 30 },
+              },
+              {
+                num: 2,
+                type: 'rect',
+                color: '#f59e0b',
+                text: '对齐图例边界',
+                bboxPct: { x: 60, y: 70, w: 25, h: 18 },
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const bf = batchFinal.structuredContent;
+    assert.equal(bf.ok, true);
+    assert.equal(bf.itemCount, 2);
+    assert.equal(bf.totalAnnotations, 3);
+    assert.ok(existsSync(bf.jsonPath));
+    assert.ok(existsSync(bf.markdownPath));
+    assert.ok(bf.markdownSummary.includes('[Image Annotation Package] (Batch'));
+    assert.ok(bf.markdownSummary.includes('## 图 1 / 2：'));
+    assert.ok(bf.markdownSummary.includes('## 图 2 / 2：'));
+    assert.ok(bf.markdownSummary.includes('统一保持暖色调与构图不变'));
+    assert.ok(bf.label.includes('2项'));
+
+    // 12. Verify language setting persistence & open_annotator filePaths array
+    const saveLang = await client.request('tools/call', {
+      name: 'app_save_settings',
+      arguments: { lang: 'en' },
+    });
+    assert.equal(saveLang.structuredContent.ok, true);
+    const openBatch = await client.request('tools/call', {
+      name: 'open_annotator',
+      arguments: { filePaths: [sampleImg.path, largePdf.path], workspaceDir: WORKSPACE_ROOT },
+    });
+    assert.equal(openBatch.structuredContent.savedLang, 'en');
+    assert.equal(openBatch.structuredContent.initialImagePaths.length, 2);
   } finally {
     client.close();
     rmSync(dataDir, { recursive: true, force: true });
